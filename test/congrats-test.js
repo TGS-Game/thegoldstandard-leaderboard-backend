@@ -48,7 +48,9 @@ async function setup({
   delay = 10,
   bellAnswers = [{ status: 202, body: { status: "scheduled" } }],
   pushAnswers = [{ status: 200, body: { id: "push-id-1" } }],
-  storage
+  storage,
+  // Most tests want the bell On (its default is Off now).
+  bellOn = true
 } = {}) {
   const slackTeam = await h.startMockServer(() => ({ status: 200, body: "ok" }));
   const slackSystem = await h.startMockServer(() => ({ status: 200, body: "ok" }));
@@ -72,7 +74,11 @@ async function setup({
       pushRetryDelaysMs: [5, 5]
     }
   };
-  const service = new LeaderboardService(storage || new FakeStorage(), config);
+  const store = storage || new FakeStorage();
+  if (bellOn && store.settings) {
+    store.settings.set("congrats_bell_mode", "on");
+  }
+  const service = new LeaderboardService(store, config);
   const app = await h.listen(createApp(service, config));
   const bell = [];
   const push = [];
@@ -147,6 +153,13 @@ async function setModes(ctx, settings) {
   return h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/settings", headers: AUTH, body: settings });
 }
 
+async function testBell(ctx) {
+  return h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test-bell", headers: AUTH, body: {} });
+}
+async function testPush(ctx) {
+  return h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test-push", headers: AUTH, body: {} });
+}
+
 function safeJson(text) {
   try { return JSON.parse(text); } catch (_e) { return null; }
 }
@@ -174,7 +187,14 @@ async function main() {
     check("default text merged", c.mergeText(c.DEFAULT_TEXT, v) === "Congratulations to Test Player, 2.25g, now 3rd on the leaderboard!", c.mergeText(c.DEFAULT_TEXT, v));
     check("country tag", c.mergeText("{name} from {country}", v) === "Test Player from United Kingdom");
     check("unknown tags removed", c.mergeText("Hi {name}{unknown} {foo}!", v) === "Hi Test Player!", c.mergeText("Hi {name}{unknown} {foo}!", v));
-    check("cut to 200 characters", c.mergeText("x".repeat(300), v).length === 200);
+    check("merged text cut to 300 characters", c.mergeText("x".repeat(400), v).length === 300);
+    check("{link} tag", c.mergeText("Play: {link}", { ...v, link: c.DEFAULT_GAME_LINK }) === "Play: https://support.thegoldstandard.com/auvesta/switchmax-game.html");
+    check("line breaks kept", c.mergeText("Hi {name}\nWell done!", v) === "Hi Test Player\nWell done!");
+    check("unknownTags: none for the five tags", c.unknownTags("{name} {country} {score} {position} {link}").length === 0);
+    check("unknownTags: finds typos and odd ones, once each", JSON.stringify(c.unknownTags("{nme} {Name} {} {nme} { name }")) === JSON.stringify(["{nme}", "{Name}", "{}", "{ name }"]), JSON.stringify(c.unknownTags("{nme} {Name} {} {nme} { name }")));
+    check("parseCap: 0..20 numbers and digit strings", c.parseCap(0) === 0 && c.parseCap(20) === 20 && c.parseCap("7") === 7 && c.parseCap(" 3 ") === 3);
+    check("parseCap: refuses 21, -1, 1.5, '', 'abc', null", [21, -1, 1.5, "", "abc", null, "21", "1e1"].every((x) => c.parseCap(x) === null));
+    check("parseMode: on/off only, legacy test refused", c.parseMode("on") === "on" && c.parseMode(" OFF ") === "off" && c.parseMode("test") === null);
     const u1 = c.stableUuid("leaderboard-top10:entry-1");
     check("stable UUID: same input, same UUID", u1 === c.stableUuid("leaderboard-top10:entry-1"));
     check("stable UUID: other input, other UUID", u1 !== c.stableUuid("leaderboard-top10:entry-2"));
@@ -339,26 +359,55 @@ async function main() {
     await runDue(ctx);
     const b = ctx.bell[0] || { json: {}, headers: {} };
     check("bell: type high_score_approved", b.json.type === "high_score_approved");
-    check("bell: data {player_name, name, score, position, country, entry_id}",
-      JSON.stringify(b.json.data) === JSON.stringify({ player_name: "Test Player", name: "Test Player", score: "2.25g", position: "1st", country: "United Kingdom", entry_id: entry.id }),
+    check("bell: data has the old keys plus title and message (default texts, merged)",
+      JSON.stringify(b.json.data) === JSON.stringify({
+        player_name: "Test Player", name: "Test Player", score: "2.25g", position: "1st", country: "United Kingdom", entry_id: entry.id,
+        title: "New SwitchMax high score!",
+        message: "Congratulations to Test Player, 2.25g, now 1st on the leaderboard!"
+      }),
       JSON.stringify(b.json.data));
     check("bell: key leaderboard:top10:<masked key>:<entry id>", b.json.idempotency_key === `leaderboard:top10:${KEY.slice(0, 8)}:${entry.id}`, b.json.idempotency_key);
-    check("bell: default mode is Test only -> test_only:true at the top level", b.json.test_only === true && !("test_only" in b.json.data));
+    check("bell On: a real approval is never test_only", !("test_only" in b.json) && !("test_only" in b.json.data));
     check("bell: Bearer secret", b.headers.Authorization === `Bearer ${SECRET}`);
     check("bell: the real GUID is never sent", !JSON.stringify(b.json).includes(s.guid));
-    check("row: bell test, push off (default)", lastRow(ctx).bellResult === "test" && lastRow(ctx).pushResult === "off");
+    check("row: bell sent, push off (default)", lastRow(ctx).bellResult === "sent" && lastRow(ctx).pushResult === "off");
 
-    await setModes(ctx, { bellMode: "on" });
-    await save(ctx, { name: "Ben-GB-3.00", score: 300, extra: "yes" });
+    await setModes(ctx, { bellTitle: "{name} is {position}!", bellText: "{name} from {country} scored {score}.\nPlay: {link}" });
+    await save(ctx, { name: "Ben-DE-3.00", score: 300, extra: "yes" });
     await runDue(ctx);
-    check("bell On: no test_only", ctx.bell.length === 2 && !("test_only" in ctx.bell[1].json), JSON.stringify(ctx.bell[1] && ctx.bell[1].json));
-    check("row: bell sent", lastRow(ctx).bellResult === "sent");
+    const d = (ctx.bell[1] || { json: { data: {} } }).json.data;
+    check("bell: saved title and message, merged (link + line break)", d.title === "Ben is 1st!" && d.message === "Ben from DE scored 3.00g.\nPlay: https://support.thegoldstandard.com/auvesta/switchmax-game.html", JSON.stringify(d));
 
     await setModes(ctx, { bellMode: "off" });
     await save(ctx, { name: "Cy-GB-4.00", score: 400, extra: "yes" });
     await runDue(ctx);
     check("bell Off: no request", ctx.bell.length === 2 && lastRow(ctx).bellResult === "off");
     await ctx.close();
+
+    const fresh = await setup({ bellOn: false });
+    await save(fresh, { name: "Ann-GB-2.25", score: 225, extra: "yes" });
+    await runDue(fresh);
+    check("default (nothing saved): bell Off, nothing sent", fresh.bell.length === 0 && lastRow(fresh).bellResult === "off");
+    await fresh.close();
+
+    const legacy = new FakeStorage();
+    legacy.settings.set("congrats_bell_mode", "test");
+    legacy.settings.set("congrats_push_mode", "test");
+    const old = await setup({ storage: legacy, bellOn: false });
+    await save(old, { name: "Ann-GB-2.25", score: 225, extra: "yes" });
+    await runDue(old);
+    check("legacy stored \"test\": read as Off, nothing sent (no test_only send either)", old.bell.length === 0 && old.push.length === 0 && lastRow(old).bellResult === "off" && lastRow(old).pushResult === "off");
+    const oldState = JSON.parse((await h.request(old.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("legacy \"test\": admin shows Off / Off", oldState.settings.bellMode === "off" && oldState.settings.pushMode === "off");
+    await old.close();
+
+    const custom = await setup({ });
+    custom.service.congrats.gameLink = "https://example.test/game";
+    await setModes(custom, { bellText: "Go: {link}" });
+    await save(custom, { name: "Ann-GB-2.25", score: 225, extra: "yes" });
+    await runDue(custom);
+    check("{link} follows the configured game link (GAME_LINK_URL)", custom.bell[0] && custom.bell[0].json.data.message === "Go: https://example.test/game");
+    await custom.close();
   }
 
   console.log("\n=== bell: support site automation off, missing secret ===");
@@ -377,10 +426,10 @@ async function main() {
     await ctx2.close();
   }
 
-  console.log("\n=== push payload and segment per mode ===");
+  console.log("\n=== push payload and segment ===");
   {
     const ctx = await setup();
-    await setModes(ctx, { pushMode: "test", bellMode: "off" });
+    await setModes(ctx, { pushMode: "on", bellMode: "off" });
     const s = await save(ctx, { name: "Test Player-United Kingdom-2.25", score: 225, extra: "yes" });
     const entry = await ctx.storage.getEntry(KEY, s.guid);
     await runDue(ctx);
@@ -390,22 +439,25 @@ async function main() {
     check("push: app_id", p.json.app_id === APP_ID);
     check("push: text merged", p.json.contents && p.json.contents.en === "Congratulations to Test Player, 2.25g, now 1st on the leaderboard!", JSON.stringify(p.json.contents));
     check("push: heading", p.json.headings && p.json.headings.en === "SwitchMax leaderboard");
-    check("push Test only: segment Test Users", JSON.stringify(p.json.included_segments) === "[\"Test Users\"]");
+    check("push On: segment Subscribed Users", JSON.stringify(p.json.included_segments) === "[\"Subscribed Users\"]");
     check("push: stable idempotency_key from the entry id", p.json.idempotency_key === c.stableUuid(`leaderboard-top10:${entry.id}`));
-    check("push: no url / link", !("url" in p.json) && !("app_url" in p.json) && !("web_url" in p.json));
-    check("row: push test", lastRow(ctx).pushResult === "test");
+    check("push: no url / link field", !("url" in p.json) && !("app_url" in p.json) && !("web_url" in p.json));
+    check("row: push sent", lastRow(ctx).pushResult === "sent");
 
-    await setModes(ctx, { pushMode: "on", pushText: "Well done {name} ({country}) - {position} with {score}{nope}" });
+    await setModes(ctx, { pushText: "Well done {name} ({country}) - {position} with {score}" });
     await save(ctx, { name: "Ben-DE-3.00", score: 300, extra: "yes" });
     await runDue(ctx);
     const p2 = ctx.push[1] || { json: {} };
-    check("push On: segment Subscribed Users", JSON.stringify(p2.json.included_segments) === "[\"Subscribed Users\"]");
     check("push: edited text with tags", p2.json.contents && p2.json.contents.en === "Well done Ben (DE) - 1st with 3.00g", JSON.stringify(p2.json.contents));
-    check("row: push sent", lastRow(ctx).pushResult === "sent");
+
+    await setModes(ctx, { pushMode: "off" });
+    await save(ctx, { name: "Cy-GB-4.00", score: 400, extra: "yes" });
+    await runDue(ctx);
+    check("push Off: no request", ctx.push.length === 2 && lastRow(ctx).pushResult === "off");
     await ctx.close();
   }
 
-  console.log("\n=== push daily cap: 2 per London day, test not counted ===");
+  console.log("\n=== push daily limit: saved on the admin page, London day, tests not counted ===");
   {
     const ctx = await setup();
     await setModes(ctx, { pushMode: "on", bellMode: "on" });
@@ -416,39 +468,54 @@ async function main() {
     };
     await approveOne(); await approveOne(); // due 23:10, 23:10
     await runDue(ctx); // 23:10
-    check("first two On pushes sent", rows(ctx).filter((r) => r.pushResult === "sent").length === 2);
+    check("first two On pushes sent (default limit 2)", rows(ctx).filter((r) => r.pushResult === "sent").length === 2);
+    const teamBefore = teamTexts(ctx).length;
     await approveOne();
     await runDue(ctx); // 23:20
     check("third the same London day: capped", lastRow(ctx).pushResult === "capped" && ctx.push.length === 2, lastRow(ctx).pushResult);
     check("capped: the bell still goes", lastRow(ctx).bellResult === "sent");
-    check("capped: Slack line says capped", teamTexts(ctx).some((t) => t.endsWith("(bell: on, push: capped)")), JSON.stringify(teamTexts(ctx)));
+    const capLines = teamTexts(ctx).slice(teamBefore);
+    check("capped: exactly ONE #depot-alerts line, saying the push was skipped and the bell went out",
+      capLines.length === 1 && capLines[0] === `Top-10 push skipped for P1002 (1st): today's limit of 2 app pushes is used up. The support-site bell still went out.`,
+      JSON.stringify(capLines));
+    check("capped line went to the team webhook", ctx.slackTeam.requests.every((r) => r.url === "/team"));
     const state = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
-    check("admin: pushes sent today 2/2", state.push.sentToday === 2 && state.push.dailyCap === 2);
+    check("admin: pushes sent today 2 of 2", state.push.sentToday === 2 && state.push.dailyCap === 2 && state.settings.pushCap === 2);
 
-    await setModes(ctx, { pushMode: "test" });
+    ctx.service.advance(60);
+    const t = await testPush(ctx);
+    check("Test push also works over the limit", t.status === 200 && JSON.parse(t.body).result === "test", t.body);
+
+    await setModes(ctx, { pushCap: 3 });
     await approveOne();
     await runDue(ctx); // 23:30
-    check("Test-mode push over the cap still goes (not counted)", lastRow(ctx).pushResult === "test" && ctx.push.length === 3);
-    const t = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test", headers: AUTH, body: {} });
-    check("Send test also works over the cap", t.status === 200 && JSON.parse(t.body).push === "test", t.body);
+    check("limit raised to 3 on the admin page: sent again the same day", lastRow(ctx).pushResult === "sent" && ctx.push.length === 4, lastRow(ctx).pushResult);
 
-    await setModes(ctx, { pushMode: "on" });
+    await setModes(ctx, { pushCap: 0, bellMode: "off" });
+    await approveOne();
+    await runDue(ctx); // 23:40
+    const offLine = teamTexts(ctx)[teamTexts(ctx).length - 1];
+    check("limit 0 + bell Off: capped, line says the bell is off", lastRow(ctx).pushResult === "capped" && offLine === "Top-10 push skipped for P1004 (1st): today's limit of 0 app pushes is used up. The support-site bell is switched off, so nothing went out.", offLine);
+
+    await setModes(ctx, { pushCap: 2, bellMode: "on" });
     ctx.service.setClock(Date.UTC(2026, 11, 1, 0, 0) / 1000 - 5 * 60); // 23:55
     await approveOne();
     await runDue(ctx); // 00:05 London, 1 Dec
     check("after London midnight: sent again", lastRow(ctx).pushResult === "sent" && lastRow(ctx).pushDate === "2026-12-01", `${lastRow(ctx).pushResult} ${lastRow(ctx).pushDate}`);
     await ctx.close();
 
-    const bst = await setup({ cap: 1 });
-    await setModes(bst, { pushMode: "on" });
-    bst.service.setClock(Date.UTC(2026, 6, 1, 22, 40) / 1000); // London 23:40 BST
-    await save(bst, { name: "A-GB-1.00", score: 100, extra: "yes" });
-    await runDue(bst); // 22:50 UTC = 23:50 London, 1 Jul
-    await save(bst, { name: "B-GB-2.00", score: 200, extra: "yes" });
-    bst.service.advance(5 * 60); // due 23:10 UTC = 00:10 London, 2 Jul
-    await runDue(bst);
-    check("summer time: 23:10 UTC is the next London day (cap 1 not reached)", rows(bst).map((r) => r.pushResult).join(",") === "sent,sent" && lastRow(bst).pushDate === "2026-07-02", rows(bst).map((r) => `${r.pushResult}@${r.pushDate}`).join(","));
-    await bst.close();
+    const env = await setup({ cap: 1 });
+    const envState = JSON.parse((await h.request(env.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("nothing saved: the limit is PUSH_DAILY_CAP (here 1)", envState.settings.pushCap === 1 && envState.defaults.pushCap === 1);
+    await setModes(env, { pushMode: "on" });
+    env.service.setClock(Date.UTC(2026, 6, 1, 22, 40) / 1000); // London 23:40 BST
+    await save(env, { name: "A-GB-1.00", score: 100, extra: "yes" });
+    await runDue(env); // 22:50 UTC = 23:50 London, 1 Jul
+    await save(env, { name: "B-GB-2.00", score: 200, extra: "yes" });
+    env.service.advance(5 * 60); // due 23:10 UTC = 00:10 London, 2 Jul
+    await runDue(env);
+    check("summer time: 23:10 UTC is the next London day (limit 1 not reached)", rows(env).map((r) => r.pushResult).join(",") === "sent,sent" && lastRow(env).pushDate === "2026-07-02", rows(env).map((r) => `${r.pushResult}@${r.pushDate}`).join(","));
+    await env.close();
   }
 
   console.log("\n=== push: missing OneSignal keys ===");
@@ -463,6 +530,8 @@ async function main() {
     check("no keys: bell still goes", ctx.bell.length === 2);
     check("no keys: logged once", logs.filter((l) => l.includes("push: off (ONESIGNAL_APP_ID or ONESIGNAL_API_KEY not set)")).length === 1);
     check("no keys: describe says off", ctx.service.describeNotifications().includes("push off"));
+    const state = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("no keys + push On: the summary says pushes are not connected", /not connected/.test(state.summary.now) && state.push.configured === false, state.summary.now);
     await ctx.close();
   }
 
@@ -500,14 +569,12 @@ async function main() {
     await down.close();
 
     const bad = await setup({ pushAnswers: [{ status: 400, body: { errors: ["Segment Test Users not found"] } }] });
-    await setModes(bad, { pushMode: "test" });
-    await save(bad, { name: "A-GB-1.00", score: 100, extra: "yes" });
-    await runDue(bad);
-    check("400: one try, failed, alert names the problem", bad.push.length === 1 && lastRow(bad).pushResult === "failed" && systemTexts(bad).some((t) => t.includes("not found")), JSON.stringify(systemTexts(bad)));
+    const r = await testPush(bad);
+    check("400 on a test push: one try, failed, alert names the problem and the test segment", bad.push.length === 1 && JSON.parse(r.body).result === "failed" && systemTexts(bad).some((t) => t.includes("not found") && t.includes("\"Test Users\"")), JSON.stringify(systemTexts(bad)));
     await bad.close();
 
     const none = await setup({ pushAnswers: [{ status: 200, body: { id: "", errors: ["All included players are not subscribed"] } }] });
-    await setModes(none, { pushMode: "test" });
+    await setModes(none, { pushMode: "on" });
     await save(none, { name: "A-GB-1.00", score: 100, extra: "yes" });
     await runDue(none);
     check("200 without id: recorded as none, no alert", lastRow(none).pushResult === "none" && systemTexts(none).length === 0);
@@ -523,31 +590,25 @@ async function main() {
     check("team line, exact text", JSON.stringify(teamTexts(ctx)) === JSON.stringify(["Leaderboard: congratulations sent for Test Player, 2.25g, now 1st (bell: on, push: sent)"]), JSON.stringify(teamTexts(ctx)));
     check("team line went to SLACK_WEBHOOK_URL (#depot-alerts), not the system webhook", ctx.slackTeam.requests.every((r) => r.url === "/team") && systemTexts(ctx).length === 0);
 
-    await setModes(ctx, { bellMode: "test", pushMode: "test" });
+    await setModes(ctx, { bellMode: "on", pushMode: "off" });
     await save(ctx, { name: "Ben-GB-3.00", score: 300, extra: "yes" });
     await runDue(ctx);
-    check("both test: TEST: prefix", teamTexts(ctx)[1] === "TEST: Leaderboard: congratulations sent for Ben, 3.00g, now 1st (bell: test, push: test)", teamTexts(ctx)[1]);
-
-    await setModes(ctx, { bellMode: "test", pushMode: "off" });
-    await save(ctx, { name: "Cy-GB-4.00", score: 400, extra: "yes" });
-    await runDue(ctx);
-    check("bell test + push off (nothing to customers): TEST: prefix", teamTexts(ctx)[2] === "TEST: Leaderboard: congratulations sent for Cy, 4.00g, now 1st (bell: test, push: off)", teamTexts(ctx)[2]);
+    check("bell only: line says push off", teamTexts(ctx)[1] === "Leaderboard: congratulations sent for Ben, 3.00g, now 1st (bell: on, push: off)", teamTexts(ctx)[1]);
 
     await setModes(ctx, { bellMode: "off", pushMode: "off" });
     await save(ctx, { name: "Di-GB-5.00", score: 500, extra: "yes" });
     await runDue(ctx);
-    check("both off: no Slack line", teamTexts(ctx).length === 3);
+    check("both off: no Slack line", teamTexts(ctx).length === 2);
 
     await seed(ctx.storage, { name: "Zed-GB-99.00", score: 9900 });
     for (let i = 0; i < 10; i++) await seed(ctx.storage, { name: `Q${i}-GB-50.00`, score: 5000 + i });
     await setModes(ctx, { bellMode: "on" });
     await save(ctx, { name: "Low-GB-0.10", score: 10, extra: "yes" });
     await runDue(ctx);
-    check("cancelled: no Slack line", teamTexts(ctx).length === 3 && systemTexts(ctx).length === 0);
+    check("cancelled: no Slack line", teamTexts(ctx).length === 2 && systemTexts(ctx).length === 0);
     await ctx.close();
 
     const failing = await setup({ bellAnswers: [{ status: 503, body: {} }] });
-    await setModes(failing, { bellMode: "on" });
     await save(failing, { name: "Ann-GB-2.25", score: 225, extra: "yes" });
     await runDue(failing);
     check("bell gave up: failed, one system alert, no team line", lastRow(failing).bellResult === "failed" && systemTexts(failing).length === 1 && teamTexts(failing).length === 0, JSON.stringify([systemTexts(failing), teamTexts(failing)]));
@@ -563,52 +624,133 @@ async function main() {
     await runDue(refused);
     check("bell 401: failed after one try, alert mentions the secret", refused.bell.length === 1 && systemTexts(refused).some((t) => t.includes("NOTIFICATIONS_EVENT_SECRET")) && !systemTexts(refused).some((t) => t.includes(SECRET)));
     await refused.close();
+
+    check("cappedLine wording when the bell failed / automation off",
+      c.cappedLine({ name: "A", position: "2nd" }, "failed", 1) === "Top-10 push skipped for A (2nd): today's limit of 1 app push is used up. The support-site bell failed too (see #system-alerts)." &&
+      c.cappedLine({ name: "A", position: "2nd" }, "automation off", 2).includes("automation is off"));
   }
 
-  console.log("\n=== admin API: settings and Send test ===");
+  console.log("\n=== admin API: state and settings ===");
   {
-    const ctx = await setup();
+    const ctx = await setup({ bellOn: false });
     const unauth = await h.request(ctx.base, { path: "/admin/api/congrats" });
     check("no admin auth: 401", unauth.status === 401);
     const state = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
-    check("defaults: bell Test only, push Off, default text", state.settings.bellMode === "test" && state.settings.pushMode === "off" && state.settings.pushText === c.DEFAULT_TEXT);
-    check("state: merge tags, cap, segments, delay", state.mergeTags.join(" ") === "{name} {score} {position} {country}" && state.push.dailyCap === 2 && state.push.segment === "Subscribed Users" && state.push.testSegment === "Test Users" && state.delayMinutes === 10);
-    check("state: preview of the push text", state.push.preview === "Congratulations to Test Player, 2.25g, now 3rd on the leaderboard!");
-    check("state: never contains the OneSignal key or app id", !JSON.stringify(state).includes(API_KEY) && !JSON.stringify(state).includes(APP_ID));
+    check("defaults: bell Off, push Off, default texts, limit 2",
+      state.settings.bellMode === "off" && state.settings.pushMode === "off" && state.settings.bellTitle === "New SwitchMax high score!" &&
+      state.settings.bellText === c.DEFAULT_TEXT && state.settings.pushText === c.DEFAULT_TEXT && state.settings.pushCap === 2, JSON.stringify(state.settings));
+    check("state: defaults block", JSON.stringify(state.defaults) === JSON.stringify({ bellTitle: "New SwitchMax high score!", bellText: c.DEFAULT_TEXT, pushText: c.DEFAULT_TEXT, pushCap: 2 }));
+    check("state: limits", state.limits.bellTitle === 120 && state.limits.bellText === 280 && state.limits.pushText === 200 && state.limits.merged === 300 && state.limits.pushCapMax === 20);
+    check("state: five merge tags with meaning + example", state.mergeTags.map((t) => t.tag).join(" ") === "{name} {country} {score} {position} {link}" && state.mergeTags.every((t) => t.meaning && t.example) && state.mergeTags[4].example === c.DEFAULT_GAME_LINK);
+    check("state: segments (names only), delay, configured flags", state.push.segment === "Subscribed Users" && state.push.testSegment === "Test Users" && state.delayMinutes === 10 && state.bell.configured === true && state.push.configured === true);
+    check("state: previews with sample values", state.bell.preview.title === "New SwitchMax high score!" && state.push.preview === "Congratulations to Test Player, 2.25g, now 3rd on the leaderboard!" && state.bell.buttonLabel === "Play SwitchMax" && state.push.heading === "SwitchMax leaderboard");
+    check("state: never sent / never tested yet", state.bell.lastSent === null && state.push.lastSent === null && state.bell.lastTest === null && state.push.lastTest === null);
+    check("state: summary explains and says nothing is sent", /we wait 10 minutes/.test(state.summary.how) && /"Subscribed Users" segment/.test(state.summary.how) && /at most 2 pushes a day/.test(state.summary.how) && state.summary.now === "Right now: bell Off, push Off, so nothing is sent.", JSON.stringify(state.summary));
+    check("state: never contains the OneSignal key or app id or the event secret", !JSON.stringify(state).includes(API_KEY) && !JSON.stringify(state).includes(APP_ID) && !JSON.stringify(state).includes(SECRET));
 
     const form = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/settings", headers: { ...AUTH, "Content-Type": "application/x-www-form-urlencoded" }, body: "bellMode=on" });
     check("settings: form post refused (415)", form.status === 415);
-    const badMode = await setModes(ctx, { bellMode: "maybe" });
-    check("settings: unknown mode 400", badMode.status === 400);
-    const long = await setModes(ctx, { pushText: "x".repeat(201) });
-    check("settings: text over 200 characters 400", long.status === 400);
-    const saved = await setModes(ctx, { bellMode: "on", pushMode: "test", pushText: "Nice one {name}!" });
-    const savedJson = JSON.parse(saved.body);
-    check("settings saved", saved.status === 200 && savedJson.settings.bellMode === "on" && savedJson.settings.pushMode === "test" && savedJson.settings.pushText === "Nice one {name}!", saved.body);
-    const reset = await setModes(ctx, { pushText: "  " });
-    check("empty text: back to the default", JSON.parse(reset.body).settings.pushText === c.DEFAULT_TEXT);
+    const bad = async (body, pattern, name) => {
+      const res = await setModes(ctx, body);
+      check(`settings: ${name} -> 400`, res.status === 400 && (!pattern || pattern.test(res.body)), `${res.status} ${res.body}`);
+    };
+    await bad({ bellMode: "test" }, /must be "on" or "off"/, "bell mode \"test\" (no longer allowed)");
+    await bad({ pushMode: "maybe" }, /must be "on" or "off"/, "unknown push mode");
+    await bad({ bellTitle: "x".repeat(121) }, /at most 120/, "title over 120");
+    await bad({ bellText: "x".repeat(281) }, /at most 280/, "bell text over 280");
+    await bad({ pushText: "x".repeat(201) }, /at most 200/, "push text over 200");
+    await bad({ bellText: "Hi {nme}, {score}" }, /merge tag we don't know: \{nme\}/, "unknown merge tag");
+    await bad({ pushText: "{Name} {foo}" }, /merge tags we don't know: \{Name\} \{foo\}/, "two unknown merge tags");
+    await bad({ bellTitle: 5 }, /must be text/, "title not text");
+    await bad({ pushCap: 21 }, /0 to 20/, "limit 21");
+    await bad({ pushCap: -1 }, /0 to 20/, "limit -1");
+    await bad({ pushCap: "2.5" }, /0 to 20/, "limit 2.5");
+    await bad({ bellMode: "on", pushText: "{oops}" }, null, "one bad field");
+    const afterBad = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("nothing saved when one field is wrong (bell still Off)", afterBad.settings.bellMode === "off");
 
-    await setModes(ctx, { bellMode: "off", pushMode: "off" });
-    const formTest = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test", headers: { ...AUTH, "Content-Type": "text/plain" }, body: "x" });
-    check("send test: non-JSON refused (415)", formTest.status === 415 && ctx.bell.length === 0);
-    const t = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test", headers: AUTH, body: {} });
+    const saved = await setModes(ctx, { bellMode: "on", pushMode: "on", bellTitle: " Well done {name}! ", bellText: "{name}\nnow {position}", pushText: "Nice one {name}! {link}", pushCap: "5" });
+    const sj = JSON.parse(saved.body);
+    check("settings saved (trimmed), limit 5", saved.status === 200 && sj.settings.bellMode === "on" && sj.settings.pushMode === "on" && sj.settings.bellTitle === "Well done {name}!" && sj.settings.bellText === "{name}\nnow {position}" && sj.settings.pushText === "Nice one {name}! {link}" && sj.settings.pushCap === 5 && sj.push.dailyCap === 5, saved.body);
+    check("summary follows the switches", sj.summary.now === "Right now: bell On, push On." && /at most 5 pushes a day/.test(sj.summary.how), JSON.stringify(sj.summary));
+    check("stored under the documented keys", ctx.storage.settings.get("congrats_bell_title") === "Well done {name}!" && ctx.storage.settings.get("congrats_bell_text") === "{name}\nnow {position}" && ctx.storage.settings.get("congrats_push_cap") === "5");
+    const reset = JSON.parse((await setModes(ctx, { bellTitle: "  ", bellText: "", pushText: "" })).body);
+    check("empty texts: back to the defaults", reset.settings.bellTitle === "New SwitchMax high score!" && reset.settings.bellText === c.DEFAULT_TEXT && reset.settings.pushText === c.DEFAULT_TEXT);
+    const capZero = JSON.parse((await setModes(ctx, { pushCap: 0 })).body);
+    check("limit 0 is allowed", capZero.settings.pushCap === 0);
+    const one = JSON.parse((await setModes(ctx, { pushCap: 1, pushMode: "on", bellMode: "off" })).body);
+    check("summary: 1 push a day, push only", /at most 1 push a day/.test(one.summary.how) && one.summary.now === "Right now: bell Off, push On, so only the app push is sent.", JSON.stringify(one.summary));
+    await ctx.close();
+  }
+
+  console.log("\n=== admin API: Test bell and Test push ===");
+  {
+    const ctx = await setup({ bellOn: false });
+    await setModes(ctx, { bellTitle: "Hi {name}", bellText: "{name} is {position} ({score}, {country})", pushText: "Push for {name} at {position}" });
+
+    const formTest = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test-bell", headers: { ...AUTH, "Content-Type": "text/plain" }, body: "x" });
+    check("test bell: non-JSON refused (415), nothing sent", formTest.status === 415 && ctx.bell.length === 0);
+    const noAuth = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test-bell", body: {} });
+    check("test bell: no admin auth 401", noAuth.status === 401 && ctx.bell.length === 0);
+    const oldRoute = await h.request(ctx.base, { method: "POST", path: "/admin/api/congrats/test", headers: AUTH, body: {} });
+    check("old combined /test route is gone (404)", oldRoute.status === 404 && ctx.bell.length === 0 && ctx.push.length === 0);
+
+    const tb = await testBell(ctx);
     await h.sleep(60);
-    const tj = JSON.parse(t.body);
-    check("send test: 200 bell test, push test (switches Off are ignored)", t.status === 200 && tj.bell === "test" && tj.push === "test", t.body);
+    const tbj = JSON.parse(tb.body);
+    check("test bell: 200, result test, while the bell switch is Off", tb.status === 200 && tbj.result === "test" && tbj.channel === "bell", tb.body);
+    check("test bell: ONLY a bell (no push)", ctx.bell.length === 1 && ctx.push.length === 0);
     const b = ctx.bell[0] || { json: { data: {} } };
-    check("send test: bell test_only with the sample values", b.json.test_only === true && b.json.data.name === "Test Player" && b.json.data.score === "2.25g" && b.json.data.position === "3rd" && b.json.data.country === "United Kingdom");
-    check("send test: bell key is a test key", /^leaderboard:top10-test:test-/.test(b.json.idempotency_key), b.json.idempotency_key);
-    const p = ctx.push[0] || { json: {} };
-    check("send test: push to Test Users only", JSON.stringify(p.json.included_segments) === "[\"Test Users\"]");
-    check("send test: TEST: Slack line on the team channel", teamTexts(ctx).length === 1 && teamTexts(ctx)[0] === "TEST: Leaderboard: congratulations sent for Test Player, 2.25g, now 3rd (bell: test, push: test)", JSON.stringify(teamTexts(ctx)));
-    const after = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
-    check("send test: listed in recent, not counted toward the cap", after.recent.length === 1 && after.recent[0].entryRef === "test" && after.recent[0].push === "test" && after.push.sentToday === 0, JSON.stringify(after.recent));
+    check("test bell: test_only:true at the top level", b.json.test_only === true);
+    check("test bell: sample values + the SAVED title/message",
+      b.json.data.name === "Test Player" && b.json.data.score === "2.25g" && b.json.data.position === "3rd" && b.json.data.country === "United Kingdom" &&
+      b.json.data.title === "Hi Test Player" && b.json.data.message === "Test Player is 3rd (2.25g, United Kingdom)", JSON.stringify(b.json.data));
+    check("test bell: key is a test key", /^leaderboard:top10-test:test-/.test(b.json.idempotency_key), b.json.idempotency_key);
+    check("test bell: TEST: line on #depot-alerts", teamTexts(ctx).length === 1 && teamTexts(ctx)[0] === "TEST: Leaderboard: test bell (depot 5000 only) sent for Test Player, 2.25g, now 3rd", JSON.stringify(teamTexts(ctx)));
 
+    const again = await testBell(ctx);
+    check("test bell twice within 20 s: 429, nothing sent", again.status === 429 && /wait/.test(again.body) && ctx.bell.length === 1, `${again.status} ${again.body}`);
+
+    const tp = await testPush(ctx);
+    await h.sleep(60);
+    const tpj = JSON.parse(tp.body);
+    check("test push straight after a test bell: allowed (own throttle)", tp.status === 200 && tpj.result === "test", tp.body);
+    check("test push: ONLY a push (no extra bell)", ctx.push.length === 1 && ctx.bell.length === 1);
+    const p = ctx.push[0] || { json: {} };
+    check("test push: Test Users segment only, saved text with sample values", JSON.stringify(p.json.included_segments) === "[\"Test Users\"]" && p.json.contents.en === "Push for Test Player at 3rd" && p.json.headings.en === "SwitchMax leaderboard", JSON.stringify(p.json));
+    check("test push: TEST: line on #depot-alerts", teamTexts(ctx)[1] === "TEST: Leaderboard: test app push (\"Test Users\" only) sent for Test Player, 2.25g, now 3rd", teamTexts(ctx)[1]);
+    const again2 = await testPush(ctx);
+    check("test push twice within 20 s: 429", again2.status === 429 && ctx.push.length === 1);
+
+    const after = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("last test per channel: time + result", after.bell.lastTest && after.bell.lastTest.result === "test" && after.bell.lastTest.at === T0 && after.push.lastTest && after.push.lastTest.result === "test", JSON.stringify([after.bell.lastTest, after.push.lastTest]));
+    check("tests listed in recent (bell row, push row), not counted, not 'last sent'",
+      after.recent.length === 2 && after.recent.every((r) => r.entryRef === "test" && r.isTest) && after.recent.some((r) => r.bell === "test" && r.push === "") && after.recent.some((r) => r.push === "test" && r.bell === "") &&
+      after.push.sentToday === 0 && after.bell.lastSent === null && after.push.lastSent === null, JSON.stringify(after.recent));
+
+    ctx.service.advance(21);
+    const tb2 = await testBell(ctx);
+    check("after 20 s: test bell allowed again", tb2.status === 200 && ctx.bell.length === 2);
+
+    await setModes(ctx, { bellMode: "on", pushMode: "on" });
+    ctx.service.setClock(T0 + 3600);
     await save(ctx, { name: "Ann-GB-2.25", score: 225, extra: "yes" });
     await runDue(ctx);
-    const recent = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body).recent;
-    check("recent: newest first, entry ref is a short id, no GUID", recent.length === 2 && recent[0].name === "Ann" && recent[0].position === "1st" && recent[0].entryRef.length === 8 && !JSON.stringify(recent).includes("guid-"), JSON.stringify(recent));
+    const st = JSON.parse((await h.request(ctx.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("last sent per channel: the real one, with time + name + position",
+      st.bell.lastSent && st.bell.lastSent.name === "Ann" && st.bell.lastSent.position === "1st" && st.bell.lastSent.at === T0 + 3600 + 600 &&
+      st.push.lastSent && st.push.lastSent.name === "Ann", JSON.stringify([st.bell.lastSent, st.push.lastSent]));
+    check("recent: newest first, entry ref is a short id, no GUID", st.recent[0].name === "Ann" && st.recent[0].position === "1st" && st.recent[0].entryRef.length === 8 && !JSON.stringify(st.recent).includes("guid-"), JSON.stringify(st.recent[0]));
+    check("recent: at most 20 rows", st.recent.length <= 20);
     await ctx.close();
+
+    const failing = await setup({ bellAnswers: [{ status: 503, body: {} }] });
+    const fb = await testBell(failing);
+    const fbj = JSON.parse(fb.body);
+    check("test bell that fails: result failed, no TEST: team line", fbj.result === "failed" && teamTexts(failing).length === 0, fb.body);
+    const fstate = JSON.parse((await h.request(failing.base, { path: "/admin/api/congrats", headers: AUTH })).body);
+    check("failed test is recorded as the last test", fstate.bell.lastTest && fstate.bell.lastTest.result === "failed");
+    await failing.close();
   }
 
   console.log("\n=== storage without the congrats tables (SQLite) ===");

@@ -136,13 +136,17 @@ module.exports = {
     url: process.env.SUPPORT_NOTIFY_URL || ""
   },
   // Top-10 congratulations when an admin approves an entry (src/congrats.js).
-  // The Off / Test only / On switches and the push text are set on the admin
-  // page (stored in Postgres), not here.
+  // The On / Off switches, texts and daily push limit are set on the admin
+  // page /admin/congrats (stored in Postgres), not here.
   congrats: {
     // Minutes between the approval and the re-check + send.
     delayMinutes: parseNonNegativeInt(process.env.CONGRATS_DELAY_MINUTES, 10),
-    // Most real (On) app pushes per Europe/London day; the rest get the bell only.
+    // Default for the daily push limit (most real app pushes per
+    // Europe/London day; the rest get the bell only). A limit saved on the
+    // admin page (/admin/congrats, 0-20) replaces it.
     pushDailyCap: parseNonNegativeInt(process.env.PUSH_DAILY_CAP, 2),
+    // The game on the support site: the {link} merge tag.
+    gameLinkUrl: (process.env.GAME_LINK_URL || "").trim() || "https://support.thegoldstandard.com/auvesta/switchmax-game.html",
     // OneSignal app. Either unset = no app pushes (logged once).
     oneSignalAppId: process.env.ONESIGNAL_APP_ID || "",
     oneSignalApiKey: process.env.ONESIGNAL_API_KEY || "",

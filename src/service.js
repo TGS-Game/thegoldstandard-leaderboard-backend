@@ -304,8 +304,9 @@ class LeaderboardService {
     return this.requireCongrats().saveSettings(body || {});
   }
 
-  async adminSendCongratsTest() {
-    return this.requireCongrats().sendTest();
+  // channel: "bell" | "push".
+  async adminSendCongratsTest(channel) {
+    return this.requireCongrats().sendTest(channel);
   }
 
   requireCongrats() {

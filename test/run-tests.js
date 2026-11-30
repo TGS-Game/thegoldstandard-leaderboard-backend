@@ -416,6 +416,45 @@ async function main() {
 
     const wrongSecret = await request(base, { path: `/sso?token=${mintJwt({ secret: "attacker-secret", jti: "jti-secret" })}` });
     check("wrong signing secret -> 401", wrongSecret.status === 401, `status=${wrongSecret.status}`);
+
+    // ?next= : only /admin and /admin/congrats, exact match.
+    const toCongrats = await request(base, { path: `/sso?token=${mintJwt({ jti: "jti-next-congrats" })}&next=${encodeURIComponent("/admin/congrats")}` });
+    const congratsCookie = sessionCookiePair(toCongrats.setCookie);
+    check("SSO next=/admin/congrats -> 302 /admin/congrats + cookie", toCongrats.status === 302 && toCongrats.headers.location === "/admin/congrats" && Boolean(congratsCookie), `status=${toCongrats.status} loc=${toCongrats.headers.location}`);
+    const toAdmin = await request(base, { path: `/sso?token=${mintJwt({ jti: "jti-next-admin" })}&next=/admin` });
+    check("SSO next=/admin -> 302 /admin", toAdmin.status === 302 && toAdmin.headers.location === "/admin", `status=${toAdmin.status} loc=${toAdmin.headers.location}`);
+    const badNexts = [
+      "https://evil.example/", "//evil.example/admin", "/admin/congrats/../../x", "/admin/congrats?x=1", "/admin/api/congrats",
+      "/Admin/congrats", "/admin/", "", "/\\evil.example", "javascript:alert(1)", "/admin/congrats#x"
+    ];
+    let allRefused = true;
+    let detail = "";
+    for (const [i, next] of badNexts.entries()) {
+      const r = await request(base, { path: `/sso?token=${mintJwt({ jti: `jti-bad-next-${i}` })}&next=${encodeURIComponent(next)}` });
+      if (r.status !== 400 || r.headers.location || r.setCookie.length) {
+        allRefused = false;
+        detail += ` ${JSON.stringify(next)}=${r.status}`;
+      }
+    }
+    check("SSO with any other next (open-redirect attempts) -> 400, no redirect, no cookie", allRefused, detail);
+    const twoNexts = await request(base, { path: `/sso?token=${mintJwt({ jti: "jti-two-next" })}&next=/admin&next=/admin/congrats` });
+    check("SSO with next given twice -> 400", twoNexts.status === 400 && !twoNexts.headers.location);
+    // A refused next does not use up the one-time jti; the same token then works.
+    const keep = mintJwt({ jti: "jti-next-kept" });
+    const refusedFirst = await request(base, { path: `/sso?token=${keep}&next=${encodeURIComponent("https://evil.example/")}` });
+    const thenOk = await request(base, { path: `/sso?token=${keep}&next=/admin/congrats` });
+    check("bad next is refused before the token is checked (jti not used up)", refusedFirst.status === 400 && thenOk.status === 302 && thenOk.headers.location === "/admin/congrats", `status=${refusedFirst.status}/${thenOk.status}`);
+    const badTokenGoodNext = await request(base, { path: `/sso?token=${mintJwt({ sign: false, jti: "jti-next-tamper" })}&next=/admin/congrats` });
+    check("tampered token with a good next -> still 401", badTokenGoodNext.status === 401 && !badTokenGoodNext.headers.location);
+    const replayNext = await request(base, { path: `/sso?token=${keep}&next=/admin/congrats` });
+    check("replayed jti with next -> 401", replayNext.status === 401);
+
+    // GET /admin/congrats: same auth and headers as /admin.
+    const congratsPage = await request(base, { path: "/admin/congrats", cookie: congratsCookie });
+    check("GET /admin/congrats (SSO session) -> 200 page", congratsPage.status === 200 && /<title>Top-10 congratulations<\/title>/.test(congratsPage.body), `status=${congratsPage.status}`);
+    check("GET /admin/congrats sets CSP frame-ancestors = HUB_ORIGIN", congratsPage.headers["content-security-policy"] === `frame-ancestors ${HUB_ORIGIN}`);
+    const congratsNoAuth = await request(base, { path: "/admin/congrats" });
+    check("GET /admin/congrats (unauth) -> 302 /admin/login, with CSP", congratsNoAuth.status === 302 && congratsNoAuth.headers.location === "/admin/login" && congratsNoAuth.headers["content-security-policy"] === `frame-ancestors ${HUB_ORIGIN}`, `status=${congratsNoAuth.status}`);
   }
 
   console.log("\n=== DIRECT_ADMIN_LOGIN switch ===");

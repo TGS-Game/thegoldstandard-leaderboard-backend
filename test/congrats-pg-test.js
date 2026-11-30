@@ -58,6 +58,15 @@ async function main() {
   const recent = await storage.listCongrats(20);
   check("recent: newest first, test flagged", recent.length === 3 && recent[0].entryId === "test-abc" && recent[0].isTest === true && recent[2].entryId === "e1" && recent[2].processedAt === 2410, JSON.stringify(recent.map((r) => r.entryId)));
 
+  const last = await storage.lastCongratsSent();
+  check("last sent per channel: real rows only (tests and test results ignored)",
+    last.bell && last.bell.name === "Ann" && last.bell.at === 2410 && last.bell.position === "1st" && last.push && last.push.name === "Ann", JSON.stringify(last));
+  await storage.recordCongratsTest({
+    entryId: "test-def", createdAt: 3200, name: "Test Player", scoreText: "2.25g", position: "3rd",
+    country: "United Kingdom", bellResult: "sent", pushResult: "", pushDate: "2026-11-30"
+  });
+  check("last sent: a test row is never counted, even with result sent", (await storage.lastCongratsSent()).bell.name === "Ann");
+
   console.log("\n=== settings ===");
   check("missing setting: null", (await storage.getSetting("congrats_bell_mode")) === null);
   await storage.setSetting("congrats_bell_mode", "on", 1);
@@ -65,7 +74,8 @@ async function main() {
   check("set + overwrite", (await storage.getSetting("congrats_bell_mode")) === "off");
 
   console.log("\n=== end to end on Postgres ===");
-  await storage.setSetting("congrats_bell_mode", "test", 3);
+  await storage.setSetting("congrats_bell_mode", "on", 3);
+  await storage.setSetting("congrats_bell_title", "Well done {name}!", 3);
   const bell = [];
   const config = {
     corsOrigin: "*",
@@ -91,9 +101,11 @@ async function main() {
   });
   check("approval through the API: queued", res.status === 200 && JSON.parse(res.body).congrats === "queued", res.body);
   await service.congrats.kick();
-  check("bell sent (default Test only)", bell.length === 1 && bell[0].test_only === true && bell[0].data.position === "1st" && bell[0].data.score === "2.25g", JSON.stringify(bell));
+  check("bell sent (On: not test_only), with the saved title", bell.length === 1 && !("test_only" in bell[0]) && bell[0].data.position === "1st" && bell[0].data.score === "2.25g" && bell[0].data.title === "Well done Test Player!", JSON.stringify(bell));
   const state = await service.getAdminCongrats();
-  check("admin state from Postgres", state.settings.bellMode === "test" && state.recent[0].name === "Test Player");
+  check("admin state from Postgres", state.settings.bellMode === "on" && state.recent[0].name === "Test Player" && state.bell.lastSent && state.bell.lastSent.name === "Test Player");
+  await storage.setSetting("congrats_bell_mode", "test", 4);
+  check("legacy \"test\" in Postgres reads as Off", (await service.getAdminCongrats()).settings.bellMode === "off");
   await app.close();
   await storage.close();
   h.finish();

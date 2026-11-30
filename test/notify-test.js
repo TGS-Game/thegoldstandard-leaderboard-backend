@@ -26,7 +26,12 @@ console.error = capture;
 
 const notifier = (url, extra = {}) =>
   new SupportNotifier({ url, secret: SECRET, timeoutMs: 1000, retryDelaysMs: [50, 50], ...extra });
-const DATA = { player_name: "Test Player", name: "Test Player", score: "2.25g", position: "3rd", country: "United Kingdom", entry_id: "e1" };
+// As congrats.js sends it: the old keys plus the fully merged title/message
+// (the support site's template is just "{title}" / "{message}").
+const DATA = {
+  player_name: "Test Player", name: "Test Player", score: "2.25g", position: "3rd", country: "United Kingdom", entry_id: "e1",
+  title: "New SwitchMax high score!", message: "Congratulations to Test Player, 2.25g, now 3rd on the leaderboard!\nPlay: https://support.thegoldstandard.com/auvesta/switchmax-game.html"
+};
 
 async function main() {
   // The notifier's retry timers are unref'd; keep the process alive meanwhile.
@@ -56,6 +61,7 @@ async function main() {
     check("Bearer secret header", e.headers.authorization === `Bearer ${SECRET}`);
     check("JSON content type", String(e.headers["content-type"]).startsWith("application/json"));
     check("type, idempotency_key and data", json.type === "high_score_approved" && json.idempotency_key === "leaderboard:top10:536aec42:e1" && JSON.stringify(json.data) === JSON.stringify(DATA));
+    check("title and message passed through unchanged (line break kept)", json.data.title === DATA.title && json.data.message === DATA.message && json.data.message.includes("\n"));
     check("no test_only by default", !("test_only" in json));
     await n.send("high_score_approved", "k-test", DATA, { testOnly: true });
     const t = JSON.parse(stub.requests[1].body);

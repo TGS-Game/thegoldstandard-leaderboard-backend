@@ -200,6 +200,22 @@ class PostgresStorage {
     return Number(result.rows[0].count);
   }
 
+  // Latest real (not test) congratulations whose bell / push went out:
+  // { bell: { at, name, position } | null, push: ... }.
+  async lastCongratsSent() {
+    const latest = async (column) => {
+      const result = await this.pool.query(`
+        SELECT processed_at, name, position FROM congrats_queue
+        WHERE is_test = FALSE AND ${column} = 'sent'
+        ORDER BY processed_at DESC NULLS LAST, id DESC
+        LIMIT 1
+      `);
+      const row = result.rows[0];
+      return row ? { at: nullableNumber(row.processed_at), name: row.name, position: row.position } : null;
+    };
+    return { bell: await latest("bell_result"), push: await latest("push_result") };
+  }
+
   async listCongrats(limit) {
     const result = await this.pool.query(`
       SELECT id, entry_id, is_test, status, reason, created_at, due_at, processed_at,

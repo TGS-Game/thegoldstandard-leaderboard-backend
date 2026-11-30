@@ -8,6 +8,10 @@ const auth = require("./auth");
 const { RateLimiter, rateLimitMiddleware } = require("./rate-limit");
 
 const MAX_META_IP_LENGTH = 200;
+
+// Where GET /sso may send the browser after signing in (?next=). Exact
+// matches only, so it can never redirect off this app.
+const SSO_NEXT_PATHS = ["/admin", "/admin/congrats"];
 const MAX_META_USER_AGENT_LENGTH = 300;
 
 // Shown instead of the password login form when DIRECT_ADMIN_LOGIN is off.
@@ -328,10 +332,21 @@ function createApp(service, config) {
     // --- Hub single sign-on -------------------------------------------------
     // Verifies a short-lived HS256 JWT (aud "leaderboard", ~60s, one-time jti).
     // The token itself is never logged. Success sets a session and redirects to
-    // /admin; any failure is a flat 401.
+    // /admin (or ?next=, one of SSO_NEXT_PATHS); any token failure is a flat
+    // 401. A bad ?next= is a 400 before the token is looked at (so its one-time
+    // jti is not used up).
     if (ssoEnabled) {
       app.get("/sso", (req, res) => {
         setAdminPageHeaders(res);
+
+        let next = "/admin";
+        if (req.query.next !== undefined) {
+          if (typeof req.query.next !== "string" || !SSO_NEXT_PATHS.includes(req.query.next)) {
+            res.status(400).type("text/plain").send("Bad request.");
+            return;
+          }
+          next = req.query.next;
+        }
 
         const headerAuth = req.headers.authorization || "";
         const bearer = headerAuth.startsWith("Bearer ")
@@ -355,7 +370,7 @@ function createApp(service, config) {
           }
 
           setSessionCookie(res, "sso");
-          res.redirect(302, "/admin");
+          res.redirect(302, next);
         } catch (error) {
           // Do not surface or log token contents.
           res.status(401).type("text/plain").send("Unauthorized.");
@@ -375,6 +390,20 @@ function createApp(service, config) {
         return;
       }
       res.sendFile(path.join(publicDir, "admin.html"));
+    });
+
+    // --- Top-10 congratulations page (same auth and headers as /admin) -----
+    app.get("/admin/congrats", (req, res) => {
+      setAdminPageHeaders(res);
+      if (!isAdminAuthorized(req)) {
+        if (sessionEnabled || !directLoginEnabled) {
+          res.redirect(302, "/admin/login");
+        } else {
+          res.status(401).type("text/plain").send("Unauthorized.");
+        }
+        return;
+      }
+      res.sendFile(path.join(publicDir, "admin-congrats.html"));
     });
 
     // --- Admin API (requires session or token) -----------------------------
@@ -476,7 +505,8 @@ function createApp(service, config) {
       }
     });
 
-    // Top-10 congratulations: switches, push text, recent sends, test send.
+    // Top-10 congratulations (/admin/congrats): switches, texts, daily push
+    // limit, recent sends, test bell / test push.
     app.get("/admin/api/congrats", async (_req, res, next) => {
       try {
         res.status(200).json(await service.getAdminCongrats());
@@ -486,7 +516,7 @@ function createApp(service, config) {
     });
 
     // JSON only (as the outbox routes), so a cross-site form post with the
-    // admin's cookie cannot change a switch or send a test.
+    // admin's cookie cannot change a switch or send a test. Bad values: 400.
     app.post("/admin/api/congrats/settings", async (req, res, next) => {
       try {
         if (!req.is("application/json")) {
@@ -498,16 +528,20 @@ function createApp(service, config) {
       }
     });
 
-    app.post("/admin/api/congrats/test", async (req, res, next) => {
-      try {
-        if (!req.is("application/json")) {
-          throw createHttpError(415, "Send JSON.");
+    // Test bell (test_only: depot 5000) / test push (the test segment). At
+    // most one per kind every 20 s (429).
+    for (const channel of ["bell", "push"]) {
+      app.post(`/admin/api/congrats/test-${channel}`, async (req, res, next) => {
+        try {
+          if (!req.is("application/json")) {
+            throw createHttpError(415, "Send JSON.");
+          }
+          res.status(200).json(await service.adminSendCongratsTest(channel));
+        } catch (error) {
+          next(error);
         }
-        res.status(200).json(await service.adminSendCongratsTest());
-      } catch (error) {
-        next(error);
-      }
-    });
+      });
+    }
 
     app.post("/admin/api/entries", async (req, res, next) => {
       try {
