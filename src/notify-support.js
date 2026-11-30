@@ -36,8 +36,11 @@ class SupportNotifier {
     return `notifications: on (events to ${safeOrigin(this.url)})`;
   }
 
-  // Resolves to "sent" | "off" | "rejected" | "failed". Never rejects.
-  send(type, idempotencyKey, data) {
+  // Resolves to "sent" | "skipped_off" (accepted, but the support site's
+  // automation is switched off) | "off" | "rejected" | "failed". Never rejects.
+  // options.testOnly: top-level test_only:true, so the support site shows it
+  // to its test depots only.
+  send(type, idempotencyKey, data, options = {}) {
     if (!this.configured) {
       if (!this.offLogged) {
         this.offLogged = true;
@@ -45,7 +48,12 @@ class SupportNotifier {
       }
       return Promise.resolve("off");
     }
-    const body = JSON.stringify({ type, idempotency_key: idempotencyKey, data });
+    const event = { type, idempotency_key: idempotencyKey };
+    if (options.testOnly === true) {
+      event.test_only = true;
+    }
+    event.data = data;
+    const body = JSON.stringify(event);
     return this.attempt(type, body, 1).catch((error) => {
       console.error(`[notify] ${type}: unexpected error ${String(error && error.message).slice(0, 200)}`);
       return "failed";
@@ -65,8 +73,12 @@ class SupportNotifier {
         signal: AbortSignal.timeout(this.timeoutMs)
       });
       // Drain the body so the connection is released.
-      await response.text().catch(() => "");
+      const text = await response.text().catch(() => "");
       if (response.ok) {
+        if (replyStatus(text) === "skipped_off") {
+          console.log(`[notify] ${type}: accepted, but the support site's automation is off (skipped_off).`);
+          return "skipped_off";
+        }
         console.log(`[notify] ${type}: delivered (HTTP ${response.status}).`);
         return "sent";
       }
@@ -94,6 +106,15 @@ class SupportNotifier {
       }
     });
     return this.attempt(type, body, tryNumber + 1);
+  }
+}
+
+function replyStatus(text) {
+  try {
+    const json = JSON.parse(text);
+    return json && typeof json.status === "string" ? json.status : "";
+  } catch (_error) {
+    return "";
   }
 }
 

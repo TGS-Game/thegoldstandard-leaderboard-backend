@@ -80,11 +80,16 @@ http://localhost:8787
 - `OBSERVE_MAX_ISSUED_PER_HOUR`: Default `2000` issued GUID rows per hour.
 - `NOTIFICATIONS_EVENT_SECRET`: Optional. Bearer secret for the support site's
   notifications endpoint (same value as on the support site). Unset: nothing is
-  sent and the startup log says `notifications: off (no secret)`.
+  sent to the bell and the startup log says `notifications: off (no secret)`.
 - `SUPPORT_NOTIFY_URL`: Optional. Default
   `https://support.thegoldstandard.com/api/notifications/events`.
-- `NOTIFY_ASCENDING_PUBLIC_KEYS`: Optional comma-separated boards where a lower
-  score is better (for the new-#1 check). Default: higher wins everywhere.
+- `CONGRATS_DELAY_MINUTES`: Default `10`. Minutes between an approval and the
+  top-10 re-check + send.
+- `PUSH_DAILY_CAP`: Default `2`. Most real ("On") app pushes per Europe/London day.
+- `ONESIGNAL_APP_ID`, `ONESIGNAL_API_KEY`: Optional. The SwitchMax app's OneSignal
+  app id and App API key. Either unset: no app pushes (one log line).
+- `PUSH_SEGMENT` (default `Subscribed Users`), `PUSH_TEST_SEGMENT` (default
+  `Test Users`): OneSignal segment names for "On" and "Test only".
 
 ## Rate Limits
 
@@ -131,28 +136,66 @@ time at 0-2 s. For short TTLs the game must (1) call `GET /authorize` when a run
 starts and upload with that GUID, and (2) call `GET /authorize` again after any
 failed upload, so a refused GUID is never kept.
 
-## Support Site Notifications
+## Top-10 Congratulations (support site bell + app push)
 
-When a game upload is accepted and becomes the new #1 on the game's board, the
-backend sends one `high_score_approved` event to the support site
+Game uploads never send anything. When an admin **approves** an entry (Extra
+changes from anything else to `yes`, in `POST /admin/api/entries` or
+`PUT /admin/api/entries/:publicKey/:userGuid`, including a new entry saved with
+`yes`) on the game's board (`OBSERVE_EXPECTED_PUBLIC_KEYS`, default the shipped
+game's key), one row is queued in `congrats_queue` (one per entry id), due after
+`CONGRATS_DELAY_MINUTES` (10). A worker (every 30 s) then re-reads the entry and
+sends nothing (row `cancelled`, with the reason) if it was deleted, is no longer
+approved, is not in the top 10, or the same player already held that place or a
+better one:
+
+- Rank = place among the approved (`yes`) entries, in the game's order (score,
+  then earlier update, then id).
+- Same player = same display name (the part of the username before the first
+  `-`, case and spaces ignored). Their best place among their other approved
+  entries (ranked without this one) must be worse than this entry's place.
+
+Values: name = display name; score = the username's last part plus `g`
+(`2.25g`; else score / 100); country = the middle part; position = `1st`..`10th`.
+
+**Bell**: one `high_score_approved` event to the support site
 (`SUPPORT_NOTIFY_URL`, `Authorization: Bearer NOTIFICATIONS_EVENT_SECRET`):
 
 ```json
 { "type": "high_score_approved",
-  "idempotency_key": "leaderboard:highscore:<publicKey>:<guidRef>:<score>",
-  "data": { "player_name": "<username>", "score": 123, "entry_id": "<entry id>" } }
+  "idempotency_key": "leaderboard:top10:<first 8 of publicKey>:<entry id>",
+  "test_only": true,
+  "data": { "player_name": "Test Player", "name": "Test Player", "score": "2.25g",
+            "position": "3rd", "country": "United Kingdom", "entry_id": "<entry id>" } }
 ```
 
-- Counts only when the upload passed every upload-session check (an upload that
-  `log` mode only lets through, or whose check could not run, never fires), on
-  an expected public key (`OBSERVE_EXPECTED_PUBLIC_KEYS`, default the shipped
-  game's key), and the score strictly beats the board's previous top score
-  (including the player's own). The first entry on an empty board does not
-  count. Admin creates and edits never fire.
-- `guidRef` is the masked GUID from `GET /get`, never the real GUID.
-- Fire-and-forget after the entry is stored: it never delays or fails the
-  upload. 5 s timeout, up to 3 tries on network errors and 5xx (same
-  idempotency key), no retry on 4xx. The secret is never logged.
+`test_only` is sent only in "Test only" mode. The bell's words are the support
+site's "New high score" template (edited in the hub's Notifications page).
+5 s timeout, up to 3 tries on network errors and 5xx, no retry on 4xx.
+
+**App push** (OneSignal): `POST https://api.onesignal.com/notifications?c=push`,
+`Authorization: Key ONESIGNAL_API_KEY`, body `app_id`, `contents.en` (the push
+message with `{name}` `{score}` `{position}` `{country}`; unknown tags removed;
+max 200 characters), `headings.en` "SwitchMax leaderboard", `included_segments`
+(`PUSH_SEGMENT` when On, `PUSH_TEST_SEGMENT` when Test only) and a stable UUID
+`idempotency_key` per entry. No link. 10 s timeout, up to 3 tries on network
+errors, 5xx and 429 (`Retry-After` respected). At most `PUSH_DAILY_CAP` (2) On
+pushes per Europe/London day; after that only the bell goes ("capped"). Test
+pushes do not count.
+
+**Switches** (admin page, stored in `app_settings`): bell Off / Test only / On
+(default Test only), push Off / Test only / On (default Off), push message.
+Admin API (session or token; POSTs must be JSON): `GET /admin/api/congrats`,
+`POST /admin/api/congrats/settings` `{bellMode, pushMode, pushText}`,
+`POST /admin/api/congrats/test` (a sample to the bell's test depots and the
+test segment, whatever the switches say).
+
+**Slack**: each congratulations that went out posts one line to #depot-alerts
+(`SLACK_WEBHOOK_URL`): "Leaderboard: congratulations sent for <name>, <score>,
+now <position> (bell: on|test|off, push: sent|test|capped|off)", with "TEST: " in
+front when nothing reached real customers. A bell or push that failed goes to
+#system-alerts (one alert per problem, then one "fixed").
+
+Postgres only: on SQLite the feature is off and the admin section says so.
 
 ## Health Check
 

@@ -1,0 +1,105 @@
+// Top-10 congratulations on the real Postgres storage: the congrats_queue and
+// app_settings tables, idempotent enqueue (queued / duplicate / requeued after
+// a cancel), claiming with a lease, the daily push count, the recent list,
+// settings, and one end-to-end approval -> bell through the service.
+// Run: TEST_DATABASE_URL=postgres://user@localhost:5432/throwaway node test/congrats-pg-test.js
+
+const { PostgresStorage } = require("../src/storage/postgres");
+const { LeaderboardService } = require("../src/service");
+const { createApp } = require("../src/app");
+const h = require("./helpers");
+
+const url = h.requireTestDatabase();
+const check = h.check;
+const KEY = "536aec42d31fa4ec5c486c219f9821f6a145562fcb069c6f19f40786fdc38678";
+const ADMIN_TOKEN = "test-admin-token";
+
+console.warn = () => {};
+
+async function main() {
+  await h.dropTables([...h.ALL_TABLES, "upload_sessions", "onboarding_outbox", "alert_state", "congrats_queue", "app_settings"]);
+  const storage = new PostgresStorage(url, { ssl: false });
+  await storage.initialize();
+  await storage.initialize(); // twice: CREATE ... IF NOT EXISTS
+
+  console.log("\n=== queue ===");
+  const base = { publicKey: KEY, userGuid: "guid-1", createdAt: 1000, dueAt: 1600 };
+  check("new entry: queued", (await storage.enqueueCongrats({ entryId: "e1", ...base })) === "queued");
+  check("same entry while pending: duplicate", (await storage.enqueueCongrats({ entryId: "e1", ...base })) === "duplicate");
+  check("not due yet: nothing claimed", (await storage.claimDueCongrats(1599, 10, 120)).length === 0);
+  const claimed = await storage.claimDueCongrats(1600, 10, 120);
+  check("due: claimed with its fields", claimed.length === 1 && claimed[0].entryId === "e1" && claimed[0].userGuid === "guid-1" && claimed[0].dueAt === 1600, JSON.stringify(claimed));
+  check("leased: not claimed twice", (await storage.claimDueCongrats(1601, 10, 120)).length === 0);
+  check("lease over: claimable again", (await storage.claimDueCongrats(1721, 10, 120)).length === 1);
+  await storage.finishCongrats(claimed[0].id, {
+    status: "cancelled", reason: "no longer approved", name: "", scoreText: "", position: "", country: "",
+    bellResult: "", pushResult: "", pushDate: "", processedAt: 1730
+  });
+  check("cancelled then approved again: requeued", (await storage.enqueueCongrats({ entryId: "e1", ...base, dueAt: 2400 })) === "requeued");
+  const again = await storage.claimDueCongrats(2400, 10, 120);
+  check("requeued row is due at the new time", again.length === 1 && again[0].dueAt === 2400);
+  await storage.finishCongrats(again[0].id, {
+    status: "done", reason: "", name: "Ann", scoreText: "2.25g", position: "1st", country: "GB",
+    bellResult: "sent", pushResult: "sent", pushDate: "2026-11-30", processedAt: 2410
+  });
+  check("done: duplicate for good", (await storage.enqueueCongrats({ entryId: "e1", ...base })) === "duplicate");
+
+  await storage.enqueueCongrats({ entryId: "e2", ...base, dueAt: 100 });
+  const e2 = (await storage.claimDueCongrats(3000, 10, 120))[0];
+  await storage.finishCongrats(e2.id, {
+    status: "done", reason: "", name: "Ben", scoreText: "3.00g", position: "1st", country: "GB",
+    bellResult: "test", pushResult: "test", pushDate: "2026-11-30", processedAt: 3000
+  });
+  await storage.recordCongratsTest({
+    entryId: "test-abc", createdAt: 3100, name: "Test Player", scoreText: "2.25g", position: "3rd",
+    country: "United Kingdom", bellResult: "test", pushResult: "test", pushDate: "2026-11-30"
+  });
+  check("push count: only real (sent) pushes that London day", (await storage.countCongratsPushes("2026-11-30")) === 1 && (await storage.countCongratsPushes("2026-12-01")) === 0);
+  const recent = await storage.listCongrats(20);
+  check("recent: newest first, test flagged", recent.length === 3 && recent[0].entryId === "test-abc" && recent[0].isTest === true && recent[2].entryId === "e1" && recent[2].processedAt === 2410, JSON.stringify(recent.map((r) => r.entryId)));
+
+  console.log("\n=== settings ===");
+  check("missing setting: null", (await storage.getSetting("congrats_bell_mode")) === null);
+  await storage.setSetting("congrats_bell_mode", "on", 1);
+  await storage.setSetting("congrats_bell_mode", "off", 2);
+  check("set + overwrite", (await storage.getSetting("congrats_bell_mode")) === "off");
+
+  console.log("\n=== end to end on Postgres ===");
+  await storage.setSetting("congrats_bell_mode", "test", 3);
+  const bell = [];
+  const config = {
+    corsOrigin: "*",
+    allowedPublicKeys: [],
+    adminToken: ADMIN_TOKEN,
+    maxUsernameLength: 127,
+    maxExtraLength: 100,
+    observe: { enabled: false },
+    notifications: { eventSecret: "s", url: "https://support.example.test/x" },
+    congrats: { delayMinutes: 0 }
+  };
+  const service = new LeaderboardService(storage, config);
+  service.supportNotifier.fetchImpl = async (_url, options) => {
+    bell.push(JSON.parse(options.body));
+    return { ok: true, status: 202, text: async () => "{\"status\":\"scheduled\"}" };
+  };
+  const app = await h.listen(createApp(service, config));
+  const res = await h.request(app.base, {
+    method: "POST",
+    path: "/admin/api/entries",
+    headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+    body: { publicKey: KEY, userGuid: "guid-pg", username: "Test Player-United Kingdom-2.25", score: 225, extra: "yes" }
+  });
+  check("approval through the API: queued", res.status === 200 && JSON.parse(res.body).congrats === "queued", res.body);
+  await service.congrats.kick();
+  check("bell sent (default Test only)", bell.length === 1 && bell[0].test_only === true && bell[0].data.position === "1st" && bell[0].data.score === "2.25g", JSON.stringify(bell));
+  const state = await service.getAdminCongrats();
+  check("admin state from Postgres", state.settings.bellMode === "test" && state.recent[0].name === "Test Player");
+  await app.close();
+  await storage.close();
+  h.finish();
+}
+
+main().catch((error) => {
+  process.stdout.write(`${error && error.stack}\n`);
+  process.exit(1);
+});

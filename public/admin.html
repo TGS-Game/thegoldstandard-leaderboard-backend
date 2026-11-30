@@ -154,6 +154,18 @@
     /* Hide the admin logout button when this page is embedded in an iframe (hub) */
     html.in-iframe #logout { display: none !important; }
 
+    /* --- Leaderboard congratulations ---------------------------------------- */
+    .congrats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; margin-bottom: 18px; }
+    .congrats-box { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 16px; background: rgba(244, 240, 232, 0.45); min-width: 0; }
+    .congrats-box h3 { margin: 0 0 10px; font-size: 1.08rem; color: var(--navy); }
+    .congrats-box p { margin: 8px 0 0; color: var(--text-dim); font-size: 0.88rem; line-height: 1.5; }
+    .congrats-box select { max-width: 220px; }
+    .congrats-box textarea { min-height: 84px; resize: vertical; }
+    .tag { display: inline-block; font-family: Consolas, monospace; font-size: 0.85rem; background: rgba(23, 63, 119, 0.08); border-radius: 6px; padding: 1px 6px; margin: 2px 2px 0 0; }
+    .congrats-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .warn { color: #a3271f; }
+    .counter { font-weight: 700; color: var(--navy); }
+
     @media (max-width: 720px) {
       .shell { padding: 18px; }
       .editor-actions { margin-left: 0; width: 100%; }
@@ -280,6 +292,89 @@
           </table>
         </div>
         <div id="profilesStatus" class="status"></div>
+      </div>
+    </section>
+
+    <!-- Leaderboard congratulations (bell + app push) -->
+    <section class="card" id="congratsCard">
+      <div class="section-head">
+        <div>
+          <h2>Leaderboard congratulations</h2>
+          <p>When you approve an entry (Extra = <strong>yes</strong>), we wait <span id="congratsDelay">10</span> minutes and check again.
+            If it is still approved and in the top 10, the player is congratulated. Nothing goes out if the approval was undone,
+            the entry was deleted, it is no longer in the top 10, or the same player already held that place or a better one.</p>
+        </div>
+        <div class="inline-controls">
+          <button id="refreshCongrats" class="btn" type="button">Refresh</button>
+        </div>
+      </div>
+
+      <div class="congrats-grid">
+        <div class="congrats-box">
+          <h3>Support site bell</h3>
+          <label for="bellMode">Send to the bell</label>
+          <select id="bellMode">
+            <option value="off">Off</option>
+            <option value="test">Test only</option>
+            <option value="on">On</option>
+          </select>
+          <p><strong>Test only</strong>: only test depot 5000 sees it. <strong>On</strong>: every customer sees it.</p>
+          <p>The bell's words are edited in the hub, under <strong>Notifications</strong>, template <strong>"New high score"</strong>
+            (its own on/off must be on too). Suggested text:<br>
+            <em>Congratulations to {name}, {score}, now {position} on the leaderboard!</em></p>
+          <p id="bellWarning" class="warn" hidden>The bell is not connected (NOTIFICATIONS_EVENT_SECRET is not set), so nothing reaches the support site.</p>
+        </div>
+
+        <div class="congrats-box">
+          <h3>App push (SwitchMax app)</h3>
+          <label for="pushMode">Send an app push</label>
+          <select id="pushMode">
+            <option value="off">Off</option>
+            <option value="test">Test only</option>
+            <option value="on">On</option>
+          </select>
+          <p><strong>Test only</strong>: only the phones in OneSignal's "<span id="pushTestSegment">Test Users</span>" segment.
+            <strong>On</strong>: everyone who allows notifications ("<span id="pushSegment">Subscribed Users</span>").</p>
+          <p>App pushes sent today: <span id="pushCount" class="counter">0/2</span>. After the daily limit, only the bell goes out.</p>
+          <p id="pushWarning" class="warn" hidden>App pushes are not connected (ONESIGNAL_APP_ID or ONESIGNAL_API_KEY is not set), so none are sent.</p>
+        </div>
+      </div>
+
+      <div class="congrats-box" style="margin-bottom: 18px;">
+        <h3>App push message</h3>
+        <label for="pushText">Message (<span id="pushTextCount">0</span>/200 characters)</label>
+        <textarea id="pushText" maxlength="200"></textarea>
+        <p>Merge tags: <span class="tag">{name}</span><span class="tag">{score}</span><span class="tag">{position}</span><span class="tag">{country}</span>
+          (any other {tag} is left out). Leave it empty to go back to the default. No link is added.</p>
+        <p>Example: <em id="pushPreview"></em></p>
+      </div>
+
+      <div class="congrats-actions">
+        <button id="saveCongrats" class="btn btn-primary" type="button">Save settings</button>
+        <button id="testCongrats" class="btn" type="button">Send test</button>
+        <span class="small">Send test: a sample ("Test Player", 2.25g, 3rd, United Kingdom) to depot 5000's bell and the test phones only, whatever the switches say. It uses the saved message.</span>
+      </div>
+      <div id="congratsStatus" class="status"></div>
+
+      <h3 style="margin: 18px 0 10px; color: var(--navy);">Last 20 congratulations</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Entry</th>
+              <th>Name</th>
+              <th>Score</th>
+              <th>Position</th>
+              <th>Bell</th>
+              <th>App push</th>
+              <th>Result</th>
+            </tr>
+          </thead>
+          <tbody id="congratsBody">
+            <tr><td colspan="8" class="small">Loading…</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
   </div>
@@ -471,12 +566,15 @@
 
       setStatus("Saving entry…");
       try {
-        await api("/admin/api/entries", {
+        const saved = await api("/admin/api/entries", {
           method: "POST",
           body: JSON.stringify(payload)
         });
         await loadEntries();
-        setStatus("Entry saved.");
+        setStatus(savedMessage(saved && saved.congrats));
+        if (saved && ["queued", "requeued"].includes(saved.congrats)) {
+          loadCongrats();
+        }
       } catch (error) {
         setStatus(error.message, true);
       }
@@ -653,6 +751,137 @@
         .replaceAll(">", "&gt;")
         .replaceAll("\"", "&quot;")
         .replaceAll("'", "&#039;");
+    }
+
+    function savedMessage(congrats) {
+      if (congrats === "queued" || congrats === "requeued") {
+        return `Entry saved and approved. If it is still in the top 10 in ${congratsDelayMinutes} minutes, the player is congratulated.`;
+      }
+      if (congrats === "failed") {
+        return "Entry saved, but its congratulations could not be queued (see the Slack alert).";
+      }
+      return "Entry saved.";
+    }
+
+    // --- Leaderboard congratulations ----------------------------------------
+    const bellModeSelect = document.getElementById("bellMode");
+    const pushModeSelect = document.getElementById("pushMode");
+    const pushTextInput = document.getElementById("pushText");
+    const congratsStatusNode = document.getElementById("congratsStatus");
+    const congratsBody = document.getElementById("congratsBody");
+    let congratsDelayMinutes = 10;
+    let congratsDefaultText = "";
+    const SAMPLE = { name: "Test Player", score: "2.25g", position: "3rd", country: "United Kingdom" };
+    const BELL_LABELS = { sent: "Sent to everyone", test: "Test (depot 5000)", off: "Off", "automation off": "Support site automation is off", failed: "Failed" };
+    const PUSH_LABELS = { sent: "Sent", test: "Test phones", capped: "Daily limit reached", none: "No one to send to", off: "Off", failed: "Failed" };
+    // Runs after the constants above exist.
+    initCongrats();
+
+    function initCongrats() {
+      document.getElementById("refreshCongrats").addEventListener("click", loadCongrats);
+      document.getElementById("saveCongrats").addEventListener("click", saveCongrats);
+      document.getElementById("testCongrats").addEventListener("click", sendCongratsTest);
+      pushTextInput.addEventListener("input", updatePushPreview);
+      loadCongrats();
+    }
+
+    async function loadCongrats() {
+      try {
+        renderCongrats(await api("/admin/api/congrats"));
+      } catch (error) {
+        congratsBody.innerHTML = '<tr><td colspan="8" class="small">Not available.</td></tr>';
+        setCongratsStatus(error.message, true);
+      }
+    }
+
+    function renderCongrats(state) {
+      congratsDelayMinutes = state.delayMinutes;
+      congratsDefaultText = state.defaultText;
+      document.getElementById("congratsDelay").textContent = String(state.delayMinutes);
+      bellModeSelect.value = state.settings.bellMode;
+      pushModeSelect.value = state.settings.pushMode;
+      pushTextInput.value = state.settings.pushText;
+      document.getElementById("pushSegment").textContent = state.push.segment;
+      document.getElementById("pushTestSegment").textContent = state.push.testSegment;
+      document.getElementById("pushCount").textContent = `${state.push.sentToday}/${state.push.dailyCap}`;
+      document.getElementById("bellWarning").hidden = state.bell.configured;
+      document.getElementById("pushWarning").hidden = state.push.configured;
+      updatePushPreview();
+      renderCongratsRows(state.recent);
+    }
+
+    function updatePushPreview() {
+      const text = pushTextInput.value.trim() || congratsDefaultText;
+      document.getElementById("pushTextCount").textContent = String(pushTextInput.value.length);
+      const merged = text.replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, tag) => (tag in SAMPLE ? SAMPLE[tag] : ""))
+        .replace(/[ \t]+/g, " ").replace(/ +([,.!?])/g, "$1").trim().slice(0, 200);
+      document.getElementById("pushPreview").textContent = merged;
+    }
+
+    function renderCongratsRows(rows) {
+      if (!rows.length) {
+        congratsBody.innerHTML = '<tr><td colspan="8" class="small">None yet.</td></tr>';
+        return;
+      }
+      congratsBody.innerHTML = "";
+      for (const row of rows) {
+        let result = "Done";
+        if (row.status === "pending") {
+          result = `Waiting (checks at ${new Date(row.dueAt * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`;
+        } else if (row.status === "cancelled") {
+          result = `Not sent: ${row.reason}`;
+        } else if (row.isTest) {
+          result = "Test send";
+        }
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${formatTimestamp(row.processedAt || row.createdAt)}</td>
+          <td>${escapeHtml(row.entryRef)}</td>
+          <td>${escapeHtml(row.name || "")}</td>
+          <td>${escapeHtml(row.score || "")}</td>
+          <td>${escapeHtml(row.position || "")}</td>
+          <td>${escapeHtml(row.bell ? (BELL_LABELS[row.bell] || row.bell) : "")}</td>
+          <td>${escapeHtml(row.push ? (PUSH_LABELS[row.push] || row.push) : "")}</td>
+          <td>${escapeHtml(result)}</td>
+        `;
+        congratsBody.appendChild(tr);
+      }
+    }
+
+    async function saveCongrats() {
+      if (pushModeSelect.value === "on" && !confirm("App push On: every SwitchMax player who allows notifications gets it (at most 2 a day). Save?")) {
+        return;
+      }
+      if (bellModeSelect.value === "on" && !confirm("Bell On: every customer on the support site sees it. Save?")) {
+        return;
+      }
+      setCongratsStatus("Saving…");
+      try {
+        const state = await api("/admin/api/congrats/settings", {
+          method: "POST",
+          body: JSON.stringify({ bellMode: bellModeSelect.value, pushMode: pushModeSelect.value, pushText: pushTextInput.value })
+        });
+        renderCongrats(state);
+        setCongratsStatus("Settings saved.");
+      } catch (error) {
+        setCongratsStatus(error.message, true);
+      }
+    }
+
+    async function sendCongratsTest() {
+      setCongratsStatus("Sending a test…");
+      try {
+        const result = await api("/admin/api/congrats/test", { method: "POST", body: "{}" });
+        setCongratsStatus(`Test sent. Bell: ${BELL_LABELS[result.bell] || result.bell}. App push: ${PUSH_LABELS[result.push] || result.push}.`);
+        await loadCongrats();
+      } catch (error) {
+        setCongratsStatus(error.message, true);
+      }
+    }
+
+    function setCongratsStatus(message, isError = false) {
+      congratsStatusNode.textContent = message;
+      congratsStatusNode.style.color = isError ? "#a3271f" : "#5b6b7c";
     }
 
     function logout() {

@@ -89,6 +89,153 @@ class PostgresStorage {
     await this.initializeObservation();
     await this.initializeUploadSessions();
     await this.initializeOnboardingOutbox();
+    await this.initializeCongrats();
+  }
+
+  // Top-10 congratulations queue (one row per approved entry) and the small
+  // settings table for the admin page's switches. Only NEW tables.
+  async initializeCongrats() {
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS congrats_queue (
+        id BIGSERIAL PRIMARY KEY,
+        entry_id TEXT NOT NULL UNIQUE,
+        public_key TEXT NOT NULL DEFAULT '',
+        user_guid TEXT NOT NULL DEFAULT '',
+        is_test BOOLEAN NOT NULL DEFAULT FALSE,
+        status TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        created_at BIGINT NOT NULL,
+        due_at BIGINT NOT NULL,
+        locked_until BIGINT NOT NULL DEFAULT 0,
+        processed_at BIGINT,
+        name TEXT NOT NULL DEFAULT '',
+        score_text TEXT NOT NULL DEFAULT '',
+        position TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        bell_result TEXT NOT NULL DEFAULT '',
+        push_result TEXT NOT NULL DEFAULT '',
+        push_date TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    await this.pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_congrats_queue_status_due ON congrats_queue(status, due_at);
+    `);
+    await this.pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_congrats_queue_push_date ON congrats_queue(push_date, push_result);
+    `);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+    `);
+  }
+
+  // "queued" (new), "requeued" (it had been cancelled, e.g. approval undone
+  // and given again) or "duplicate" (already waiting or done).
+  async enqueueCongrats({ entryId, publicKey, userGuid, createdAt, dueAt }) {
+    const result = await this.pool.query(`
+      INSERT INTO congrats_queue (entry_id, public_key, user_guid, status, created_at, due_at)
+      VALUES ($1, $2, $3, 'pending', $4, $5)
+      ON CONFLICT (entry_id) DO UPDATE
+        SET status = 'pending', reason = '', due_at = excluded.due_at, locked_until = 0, processed_at = NULL,
+            public_key = excluded.public_key, user_guid = excluded.user_guid
+        WHERE congrats_queue.status = 'cancelled'
+      RETURNING (xmax = 0) AS inserted
+    `, [entryId, publicKey, userGuid, createdAt, dueAt]);
+    if (result.rowCount === 0) {
+      return "duplicate";
+    }
+    return result.rows[0].inserted ? "queued" : "requeued";
+  }
+
+  async claimDueCongrats(now, limit, leaseSeconds) {
+    const result = await this.pool.query(`
+      UPDATE congrats_queue SET locked_until = $1 + $3
+      WHERE id IN (
+        SELECT id FROM congrats_queue
+        WHERE status = 'pending' AND due_at <= $1 AND locked_until <= $1
+        ORDER BY due_at ASC, id ASC
+        LIMIT $2
+        FOR UPDATE SKIP LOCKED
+      )
+      RETURNING id, entry_id, public_key, user_guid, due_at
+    `, [now, limit, leaseSeconds]);
+    return result.rows.map((row) => ({
+      id: Number(row.id),
+      entryId: row.entry_id,
+      publicKey: row.public_key,
+      userGuid: row.user_guid,
+      dueAt: Number(row.due_at)
+    }));
+  }
+
+  async finishCongrats(id, f) {
+    await this.pool.query(`
+      UPDATE congrats_queue
+      SET status = $2, reason = $3, name = $4, score_text = $5, position = $6, country = $7,
+          bell_result = $8, push_result = $9, push_date = $10, processed_at = $11, locked_until = 0
+      WHERE id = $1
+    `, [id, f.status, clip(f.reason), clip(f.name), clip(f.scoreText), clip(f.position), clip(f.country),
+      clip(f.bellResult), clip(f.pushResult), clip(f.pushDate), f.processedAt]);
+  }
+
+  // A "Send test" from the admin page, kept for the recent list.
+  async recordCongratsTest(f) {
+    await this.pool.query(`
+      INSERT INTO congrats_queue (
+        entry_id, is_test, status, created_at, due_at, processed_at,
+        name, score_text, position, country, bell_result, push_result, push_date
+      ) VALUES ($1, TRUE, 'done', $2, $2, $2, $3, $4, $5, $6, $7, $8, $9)
+    `, [f.entryId, f.createdAt, clip(f.name), clip(f.scoreText), clip(f.position), clip(f.country),
+      clip(f.bellResult), clip(f.pushResult), clip(f.pushDate)]);
+  }
+
+  // Real (On-mode) pushes sent on a Europe/London date ("YYYY-MM-DD").
+  async countCongratsPushes(date) {
+    const result = await this.pool.query(`
+      SELECT COUNT(*) AS count FROM congrats_queue WHERE push_date = $1 AND push_result = 'sent'
+    `, [date]);
+    return Number(result.rows[0].count);
+  }
+
+  async listCongrats(limit) {
+    const result = await this.pool.query(`
+      SELECT id, entry_id, is_test, status, reason, created_at, due_at, processed_at,
+             name, score_text, position, country, bell_result, push_result
+      FROM congrats_queue
+      ORDER BY COALESCE(processed_at, created_at) DESC, id DESC
+      LIMIT $1
+    `, [limit]);
+    return result.rows.map((row) => ({
+      id: Number(row.id),
+      entryId: row.entry_id,
+      isTest: Boolean(row.is_test),
+      status: row.status,
+      reason: row.reason,
+      createdAt: Number(row.created_at),
+      dueAt: Number(row.due_at),
+      processedAt: nullableNumber(row.processed_at),
+      name: row.name,
+      scoreText: row.score_text,
+      position: row.position,
+      country: row.country,
+      bellResult: row.bell_result,
+      pushResult: row.push_result
+    }));
+  }
+
+  async getSetting(key) {
+    const result = await this.pool.query("SELECT value FROM app_settings WHERE key = $1", [key]);
+    return result.rows[0] ? result.rows[0].value : null;
+  }
+
+  async setSetting(key, value, at) {
+    await this.pool.query(`
+      INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `, [key, String(value), at]);
   }
 
   // Outbox for sign-ups on their way to onboarding-bridge, and the alert
@@ -906,6 +1053,10 @@ function mapEntryHistory(row) {
     ip: row.ip,
     userAgent: row.user_agent
   };
+}
+
+function clip(value) {
+  return String(value === undefined || value === null ? "" : value).slice(0, 300);
 }
 
 // BIGINT columns arrive as strings; keep NULL as null instead of 0.

@@ -4,6 +4,8 @@ const { SecurityObserver } = require("./observe");
 const { Alerter } = require("./alerts");
 const { OnboardingOutbox } = require("./onboarding-outbox");
 const { SupportNotifier } = require("./notify-support");
+const { CongratsService, isApproved } = require("./congrats");
+const { compareEntries } = require("./ranking");
 
 // Stored request metadata is clamped so a hostile header cannot bloat history.
 const MAX_HISTORY_IP_LENGTH = 200;
@@ -47,7 +49,17 @@ class LeaderboardService {
       timeoutMs: notify.timeoutMs,
       retryDelaysMs: notify.retryDelaysMs
     });
-    this.ascendingPublicKeys = Array.isArray(notify.ascendingPublicKeys) ? notify.ascendingPublicKeys : [];
+    // Top-10 congratulations (bell + app push) when an admin approves an
+    // entry. Needs the congrats tables (Postgres, tests' fake); off on SQLite.
+    this.congrats = typeof storage.enqueueCongrats === "function"
+      ? new CongratsService({
+        storage,
+        config,
+        alerter: this.alerter,
+        supportNotifier: this.supportNotifier,
+        livePublicKeys: this.observer.settings.expectedPublicKeys
+      })
+      : null;
     this.lastSessionErrorLogAt = 0;
     this.pruneTimer = null;
   }
@@ -56,6 +68,9 @@ class LeaderboardService {
   start() {
     if (this.onboarding) {
       this.onboarding.start();
+    }
+    if (this.congrats) {
+      this.congrats.start();
     }
     if (this.uploadSession.mode !== "off" && !this.pruneTimer) {
       const prune = () => {
@@ -74,7 +89,10 @@ class LeaderboardService {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
     }
-    return this.onboarding ? this.onboarding.stop() : Promise.resolve();
+    return Promise.all([
+      this.onboarding ? this.onboarding.stop() : null,
+      this.congrats ? this.congrats.stop() : null
+    ]);
   }
 
   describeOnboarding() {
@@ -267,72 +285,34 @@ class LeaderboardService {
       meta
     });
 
-    // Support site notification for a new #1. Not awaited: it runs after
-    // the write and can never delay or fail this upload.
-    this.notifyIfNewTopScore({
-      publicKey,
-      userGuid,
-      username,
-      score,
-      id,
-      existing,
-      // No session (mode off) means no checks are configured to fail.
-      passedChecks: !session || session.passed === true
-    });
-
     // Only read by observe mode; the route's response does not use it.
     return { existed: Boolean(existing) };
   }
 
-  // "High score approved": a game upload that passed every check (not just
-  // let through by log mode) on one of the game's boards (the expected
-  // public keys, by default the shipped game's key) that strictly beats the
-  // board's previous top score, including the player's own previous score.
-  // The first entry on an empty board does not count. Admin edits never come
-  // here. Never throws; returns a promise for tests only.
-  notifyIfNewTopScore({ publicKey, userGuid, username, score, id, existing, passedChecks }) {
-    if (!passedChecks || !this.supportNotifier.configured) {
-      // Off: send() writes the single "off" log line and does nothing else.
-      return passedChecks ? this.supportNotifier.send("high_score_approved") : Promise.resolve("skipped");
-    }
-    if (!this.observer.settings.expectedPublicKeys.includes(publicKey)) {
-      return Promise.resolve("skipped");
-    }
-    const ascending = this.ascendingPublicKeys.includes(publicKey);
-    const beats = (a, b) => (ascending ? a < b : a > b);
-
-    return Promise.resolve()
-      .then(() => this.storage.listEntries(publicKey))
-      .then((entries) => {
-        let previousTop = existing ? existing.score : null;
-        for (const entry of entries) {
-          if (entry.userGuid === userGuid) {
-            continue;
-          }
-          if (previousTop === null || beats(entry.score, previousTop)) {
-            previousTop = entry.score;
-          }
-        }
-        if (previousTop === null || !beats(score, previousTop)) {
-          return "skipped";
-        }
-        // The masked guid ref, never the real GUID (the player's write
-        // credential), goes into the key the support site stores.
-        const guidRef = this.maskUserGuid(publicKey, userGuid);
-        return this.supportNotifier.send(
-          "high_score_approved",
-          `leaderboard:highscore:${publicKey}:${guidRef}:${score}`,
-          { player_name: username, score, entry_id: id }
-        );
-      })
-      .catch((error) => {
-        console.error(`[notify] high score check failed: ${String(error && error.message).slice(0, 200)}`);
-        return "failed";
-      });
+  describeNotifications() {
+    const congrats = this.congrats
+      ? this.congrats.describe()
+      : "Top-10 congratulations: off (this storage has no congrats tables; Postgres only).";
+    return `${this.supportNotifier.describe()}. ${congrats}`;
   }
 
-  describeNotifications() {
-    return this.supportNotifier.describe();
+  async getAdminCongrats() {
+    return this.requireCongrats().adminState();
+  }
+
+  async adminSaveCongratsSettings(body) {
+    return this.requireCongrats().saveSettings(body || {});
+  }
+
+  async adminSendCongratsTest() {
+    return this.requireCongrats().sendTest();
+  }
+
+  requireCongrats() {
+    if (!this.congrats) {
+      throw createHttpError(404, "Top-10 congratulations need the Postgres storage.");
+    }
+    return this.congrats;
   }
 
   // Admin-only since stage 1 (the route checks auth before calling this).
@@ -651,6 +631,15 @@ class LeaderboardService {
       after: { id, username, score, extra },
       meta
     });
+
+    // Approval (Extra changed from not-"yes" to "yes", including a new entry
+    // saved with "yes"): queue a top-10 congratulations, checked again after
+    // CONGRATS_DELAY_MINUTES. Never fails the save.
+    let congrats = "none";
+    if (this.congrats && isApproved(extra) && !(existing && isApproved(existing.extra))) {
+      congrats = await this.congrats.onApproved({ id, publicKey, userGuid });
+    }
+    return { congrats };
   }
 
   async adminDeleteEntry(params, meta) {
@@ -926,20 +915,6 @@ function rankEntriesForResponse(entries, options) {
       ...entry,
       rank: index + 1
     }));
-}
-
-function compareEntries(left, right, isAscending) {
-  const scoreDelta = isAscending ? left.score - right.score : right.score - left.score;
-  if (scoreDelta !== 0) {
-    return scoreDelta;
-  }
-
-  const dateDelta = left.updatedAt - right.updatedAt;
-  if (dateDelta !== 0) {
-    return dateDelta;
-  }
-
-  return left.id.localeCompare(right.id);
 }
 
 // clientUserGuid is the real GUID for the caller's own row, a mask otherwise.

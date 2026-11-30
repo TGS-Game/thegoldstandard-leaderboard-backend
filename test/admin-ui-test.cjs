@@ -168,6 +168,23 @@ async function main() {
     const switched = await waitFor("document.querySelector('#entriesBody').innerText.includes('Cara') && !document.querySelector('#entriesBody').innerText.includes('Alice')");
     chk("switching key dropdown reloads entries (Cara on key-bravo)", switched);
 
+    // --- Leaderboard congratulations section ---
+    const congratsLoaded = await waitFor("document.getElementById('pushPreview') && document.getElementById('pushPreview').textContent.length > 0");
+    chk("congrats: section loads (bell Test only, push Off by default)", congratsLoaded && await evalJs("document.getElementById('bellMode').value==='test' && document.getElementById('pushMode').value==='off'"));
+    chk("congrats: pushes today 0/2, push-not-connected note shown", await evalJs("document.getElementById('pushCount').textContent==='0/2' && !document.getElementById('pushWarning').hidden"));
+    chk("congrats: note says where the bell text is edited", await evalJs("document.getElementById('congratsCard').innerText.includes('New high score')"));
+    chk("congrats: preview of the default text", await evalJs("document.getElementById('pushPreview').textContent==='Congratulations to Test Player, 2.25g, now 3rd on the leaderboard!'"));
+    await evalJs("(()=>{const t=document.getElementById('pushText');t.value='Well done {name}, {position} from {country}!';t.dispatchEvent(new Event('input'));return 1;})()");
+    chk("congrats: preview follows the typed text", await evalJs("document.getElementById('pushPreview').textContent==='Well done Test Player, 3rd from United Kingdom!'"));
+    await evalJs("(()=>{document.getElementById('bellMode').value='off';document.getElementById('saveCongrats').click();return 1;})()");
+    chk("congrats: settings saved", await waitFor("document.getElementById('congratsStatus').textContent==='Settings saved.'"));
+    await evalJs("(()=>{document.getElementById('bellMode').value='on';document.getElementById('pushText').value='x';document.getElementById('refreshCongrats').click();return 1;})()");
+    chk("congrats: saved values come back after Refresh", await waitFor("document.getElementById('bellMode').value==='off' && document.getElementById('pushText').value==='Well done {name}, {position} from {country}!'"));
+    await evalJs("document.getElementById('testCongrats').click()");
+    chk("congrats: Send test answers and lists a test row", await waitFor("document.getElementById('congratsStatus').textContent.startsWith('Test sent.') && document.getElementById('congratsBody').innerText.includes('Test send')"), await evalJs("document.getElementById('congratsStatus').textContent"));
+    const desktopNoScroll = await evalJs("document.documentElement.scrollWidth <= document.documentElement.clientWidth");
+    chk("congrats: no horizontal scroll on desktop", desktopNoScroll);
+
     // --- Mobile usability: narrow viewport still loads, no page-level h-scroll ---
     await client.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, S);
     await client.send("Page.navigate", { url: `${base}/admin` }, S);

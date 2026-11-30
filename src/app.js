@@ -476,10 +476,43 @@ function createApp(service, config) {
       }
     });
 
+    // Top-10 congratulations: switches, push text, recent sends, test send.
+    app.get("/admin/api/congrats", async (_req, res, next) => {
+      try {
+        res.status(200).json(await service.getAdminCongrats());
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    // JSON only (as the outbox routes), so a cross-site form post with the
+    // admin's cookie cannot change a switch or send a test.
+    app.post("/admin/api/congrats/settings", async (req, res, next) => {
+      try {
+        if (!req.is("application/json")) {
+          throw createHttpError(415, "Send JSON.");
+        }
+        res.status(200).json(await service.adminSaveCongratsSettings(req.body));
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    app.post("/admin/api/congrats/test", async (req, res, next) => {
+      try {
+        if (!req.is("application/json")) {
+          throw createHttpError(415, "Send JSON.");
+        }
+        res.status(200).json(await service.adminSendCongratsTest());
+      } catch (error) {
+        next(error);
+      }
+    });
+
     app.post("/admin/api/entries", async (req, res, next) => {
       try {
-        await service.adminUpsertEntry(req.body, getRequestMeta(req));
-        res.status(200).json({ ok: true });
+        const result = await service.adminUpsertEntry(req.body, getRequestMeta(req));
+        res.status(200).json({ ok: true, congrats: result.congrats });
       } catch (error) {
         next(error);
       }
@@ -487,12 +520,12 @@ function createApp(service, config) {
 
     app.put("/admin/api/entries/:publicKey/:userGuid", async (req, res, next) => {
       try {
-        await service.adminUpsertEntry({
+        const result = await service.adminUpsertEntry({
           ...req.body,
           publicKey: req.params.publicKey,
           userGuid: req.params.userGuid
         }, getRequestMeta(req));
-        res.status(200).json({ ok: true });
+        res.status(200).json({ ok: true, congrats: result.congrats });
       } catch (error) {
         next(error);
       }

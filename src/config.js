@@ -127,16 +127,28 @@ module.exports = {
   // Slack incoming webhook for #system-alerts (failures). Unset: system alerts
   // go to SLACK_WEBHOOK_URL, with one warning in the log.
   slackSystemWebhookUrl: process.env.SLACK_SYSTEM_WEBHOOK_URL || "",
-  // Support site notifications: a "high_score_approved" event when a checked
-  // game upload becomes the new #1 (see src/notify-support.js). No secret =
-  // nothing is sent. Fire-and-forget; never affects the upload.
+  // Support site notifications: the "high_score_approved" event of the top-10
+  // congratulations (see src/notify-support.js, src/congrats.js). No secret =
+  // nothing is sent to the bell.
   notifications: {
     eventSecret: process.env.NOTIFICATIONS_EVENT_SECRET || "",
     // Blank = https://support.thegoldstandard.com/api/notifications/events
-    url: process.env.SUPPORT_NOTIFY_URL || "",
-    // Boards where a LOWER score is better. Blank = higher wins everywhere
-    // (as on the shipped game's board).
-    ascendingPublicKeys: parseCsv(process.env.NOTIFY_ASCENDING_PUBLIC_KEYS)
+    url: process.env.SUPPORT_NOTIFY_URL || ""
+  },
+  // Top-10 congratulations when an admin approves an entry (src/congrats.js).
+  // The Off / Test only / On switches and the push text are set on the admin
+  // page (stored in Postgres), not here.
+  congrats: {
+    // Minutes between the approval and the re-check + send.
+    delayMinutes: parseNonNegativeInt(process.env.CONGRATS_DELAY_MINUTES, 10),
+    // Most real (On) app pushes per Europe/London day; the rest get the bell only.
+    pushDailyCap: parseNonNegativeInt(process.env.PUSH_DAILY_CAP, 2),
+    // OneSignal app. Either unset = no app pushes (logged once).
+    oneSignalAppId: process.env.ONESIGNAL_APP_ID || "",
+    oneSignalApiKey: process.env.ONESIGNAL_API_KEY || "",
+    // OneSignal segment names. Blank = "Subscribed Users" / "Test Users".
+    pushSegment: (process.env.PUSH_SEGMENT || "").trim(),
+    pushTestSegment: (process.env.PUSH_TEST_SEGMENT || "").trim()
   },
   // Observe mode: log-only security telemetry, nothing is ever rejected. All
   // optional; blank values fall back to the defaults in observe.js.
