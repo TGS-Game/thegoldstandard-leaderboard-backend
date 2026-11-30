@@ -304,9 +304,9 @@ class LeaderboardService {
     return this.requireCongrats().saveSettings(body || {});
   }
 
-  // channel: "bell" | "push".
-  async adminSendCongratsTest(channel) {
-    return this.requireCongrats().sendTest(channel);
+  // Test push to PUSH_TEST_SEGMENT (the support site does its own bell tests).
+  async adminSendCongratsTestPush() {
+    return this.requireCongrats().sendTestPush();
   }
 
   requireCongrats() {

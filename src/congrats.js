@@ -12,19 +12,23 @@
 //      (status "cancelled", with the reason) if it was deleted, is no longer
 //      approved, is not in the top 10 of the approved entries, or the same
 //      player (same display name) already held that place or a better one.
-//   3. Bell: a "high_score_approved" event to the support site (bell switch:
-//      on | off). The title and message are written on the admin page
-//      (/admin/congrats) and sent fully merged as data.title / data.message.
+//   3. Bell: a "high_score_approved" event to the support site, ALWAYS (when
+//      NOTIFICATIONS_EVENT_SECRET is set). The support site owns the bell: its
+//      Notifications admin has the On/Off switch and the title/text template
+//      (filled from data.name, score, position, country, link). When its
+//      switch is Off it answers "skipped_off": that is normal, not a problem.
 //   4. Push: OneSignal (push switch: on | off) to the PUSH_SEGMENT segment. At
-//      most the daily limit (admin page; default PUSH_DAILY_CAP, 2) real
-//      pushes per Europe/London day; over it only the bell goes out, and one
-//      line says so in #depot-alerts.
-//   5. One line to #depot-alerts per congratulations that went out; failures
-//      go to #system-alerts (one alert per problem, then one "fixed").
-//   Tests (admin page): "Test bell" = test_only bell (the support site's test
-//   depots only); "Test push" = the PUSH_TEST_SEGMENT segment only. Both
-//   ignore the switches and the daily limit and use the saved texts.
-//   Legacy "test" switch values (from before the admin page) count as Off.
+//      most the daily limit (default PUSH_DAILY_CAP, 2) real pushes per
+//      Europe/London day; over it no push, and one line says so in
+//      #depot-alerts.
+//   5. One line to #depot-alerts per congratulations that actually went out
+//      (bell shown or push sent); failures go to #system-alerts (one alert per
+//      problem, then one "fixed").
+//   The push settings (switch, text, daily limit) and "Test push" (the
+//   PUSH_TEST_SEGMENT segment only) are reached by the support site's
+//   Notifications admin over a server-to-server API (Bearer
+//   LEADERBOARD_CONGRATS_TOKEN, see app.js). Legacy "test" switch values
+//   count as Off.
 //
 // Names and scores are taken from the packed username "Name-Country-Score",
 // exactly as the game shows them. Keys are never logged.
@@ -33,24 +37,17 @@ const crypto = require("crypto");
 const { compareEntries } = require("./ranking");
 
 const DEFAULT_TEXT = "Congratulations to {name}, {score}, now {position} on the leaderboard!";
-const DEFAULT_BELL_TITLE = "New SwitchMax high score!";
-const DEFAULT_BELL_TEXT = DEFAULT_TEXT;
 const PUSH_HEADING = "SwitchMax leaderboard";
-const PUSH_APP_NAME = "SWITCHMAX";
-const BELL_BUTTON_LABEL = "Play SwitchMax";
-// Most characters per saved text (before merging), per field.
-const LIMITS = { bellTitle: 120, bellText: 280, pushText: 200 };
-const MAX_TEXT_LENGTH = LIMITS.pushText;
-// The support site keeps at most 300 characters of each value it is sent, so
-// every merged text is cut there too.
+// Most characters in the saved push text (before merging).
+const MAX_TEXT_LENGTH = 200;
+// Merged texts are cut to 300 characters.
 const MERGED_MAX_LENGTH = 300;
 const MAX_PUSH_CAP = 20;
 const TOP_N = 10;
 const MODES = ["off", "on"];
-const DEFAULT_BELL_MODE = "off";
 const DEFAULT_PUSH_MODE = "off";
 const DEFAULT_GAME_LINK = "https://support.thegoldstandard.com/auvesta/switchmax-game.html";
-// Seconds between two tests of the same kind (stops double clicks).
+// Seconds between two test pushes (stops double clicks).
 const TEST_THROTTLE_SECONDS = 20;
 const DEFAULT_ONESIGNAL_URL = "https://api.onesignal.com/notifications?c=push";
 const DEFAULT_PUSH_SEGMENT = "Subscribed Users";
@@ -74,20 +71,14 @@ const UUID_NAMESPACE = "6f1c2b8e-3d4a-4c5b-9e7f-0a1b2c3d4e5f";
 const BELL_ALERT_KEY = "congrats_bell";
 const PUSH_ALERT_KEY = "congrats_push";
 const BELL_FIXED = "Leaderboard: fixed. Top-10 congratulations reach the support site's bell again.";
+// app_settings keys read here. Older rows (congrats_bell_mode,
+// congrats_bell_title, congrats_bell_text, congrats_last_bell_test) are left
+// in the table but no longer read: the support site owns the bell.
 const SETTING_KEYS = {
-  bellMode: "congrats_bell_mode",
   pushMode: "congrats_push_mode",
-  bellTitle: "congrats_bell_title",
-  bellText: "congrats_bell_text",
   pushText: "congrats_push_text",
   pushCap: "congrats_push_cap",
-  lastBellTest: "congrats_last_bell_test",
   lastPushTest: "congrats_last_push_test"
-};
-const TEXT_FIELDS = {
-  bellTitle: { label: "The bell title", fallback: DEFAULT_BELL_TITLE },
-  bellText: { label: "The bell message", fallback: DEFAULT_BELL_TEXT },
-  pushText: { label: "The push message", fallback: DEFAULT_TEXT }
 };
 const SAMPLE = { name: "Test Player", score: "2.25g", position: "3rd", country: "United Kingdom" };
 
@@ -232,10 +223,6 @@ function parseMode(value) {
   return MODES.includes(text) ? text : null;
 }
 
-function modeLabel(mode) {
-  return { off: "Off", on: "On" }[mode] || mode;
-}
-
 // A whole number 0..20 (a number or digits), else null.
 function parseCap(value) {
   if (typeof value === "number") {
@@ -258,14 +245,14 @@ class CongratsService {
     this.fetchImpl = fetchImpl || ((...args) => fetch(...args));
     this.now = typeof now === "function" ? now : () => Math.floor(Date.now() / 1000);
     this.delaySeconds = (Number.isInteger(source.delayMinutes) && source.delayMinutes >= 0 ? source.delayMinutes : 10) * 60;
-    // Default daily push limit (PUSH_DAILY_CAP); a limit saved on the admin
-    // page replaces it.
+    // Default daily push limit (PUSH_DAILY_CAP); a saved limit
+    // (congrats_push_cap) replaces it.
     this.dailyCap = Number.isInteger(source.pushDailyCap) && source.pushDailyCap >= 0
       ? Math.min(source.pushDailyCap, MAX_PUSH_CAP)
       : 2;
     this.gameLink = source.gameLinkUrl || DEFAULT_GAME_LINK;
-    // Last test per kind (this.now() seconds), for the double-click throttle.
-    this.lastTestAt = { bell: -Infinity, push: -Infinity };
+    // Last test push (this.now() seconds), for the double-click throttle.
+    this.lastTestAt = -Infinity;
     this.tickMs = Number.isInteger(source.tickMs) && source.tickMs > 0 ? source.tickMs : 30000;
     this.appId = source.oneSignalAppId || "";
     this.apiKey = source.oneSignalApiKey || "";
@@ -311,61 +298,50 @@ class CongratsService {
 
   // --- Settings ---------------------------------------------------------------
 
-  // Saved settings with defaults filled in. Switches are "on" | "off" (a
-  // legacy "test" or anything unknown reads as "off").
+  // Saved push settings with defaults filled in. The switch is "on" | "off"
+  // (a legacy "test" or anything unknown reads as "off").
   async getSettings() {
-    const keys = ["bellMode", "pushMode", "bellTitle", "bellText", "pushText", "pushCap"];
+    const keys = ["pushMode", "pushText", "pushCap"];
     const values = await Promise.all(keys.map((key) => this.storage.getSetting(SETTING_KEYS[key])));
     const stored = Object.fromEntries(keys.map((key, index) => [key, values[index]]));
-    const text = (field) => {
-      const value = stored[field];
-      return typeof value === "string" && value.trim() ? value : TEXT_FIELDS[field].fallback;
-    };
     const cap = parseCap(stored.pushCap);
     return {
-      bellMode: parseMode(stored.bellMode) || DEFAULT_BELL_MODE,
       pushMode: parseMode(stored.pushMode) || DEFAULT_PUSH_MODE,
-      bellTitle: text("bellTitle"),
-      bellText: text("bellText"),
-      pushText: text("pushText"),
+      pushText: typeof stored.pushText === "string" && stored.pushText.trim() ? stored.pushText : DEFAULT_TEXT,
       pushCap: cap === null ? this.dailyCap : cap
     };
   }
 
-  // body: { bellMode?, pushMode?, bellTitle?, bellText?, pushText?, pushCap? }.
+  // body: { pushMode?, pushText?, pushCap? } (other keys are ignored).
   // Everything is checked first; nothing is saved if one field is wrong. An
   // empty text means the default.
   async saveSettings(body) {
-    const updates = [];
-    for (const field of ["bellMode", "pushMode"]) {
-      if (body[field] === undefined) {
-        continue;
-      }
-      const mode = parseMode(body[field]);
-      if (!mode) {
-        throw httpError(400, `${field === "bellMode" ? "The bell" : "The push"} switch must be "on" or "off".`);
-      }
-      updates.push([SETTING_KEYS[field], mode]);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw httpError(400, "Send a JSON object.");
     }
-    for (const field of Object.keys(TEXT_FIELDS)) {
-      if (body[field] === undefined) {
-        continue;
+    const updates = [];
+    if (body.pushMode !== undefined) {
+      const mode = parseMode(body.pushMode);
+      if (!mode) {
+        throw httpError(400, 'The push switch must be "on" or "off".');
       }
-      const { label } = TEXT_FIELDS[field];
-      if (typeof body[field] !== "string") {
-        throw httpError(400, `${label} must be text.`);
+      updates.push([SETTING_KEYS.pushMode, mode]);
+    }
+    if (body.pushText !== undefined) {
+      if (typeof body.pushText !== "string") {
+        throw httpError(400, "The push message must be text.");
       }
-      const text = body[field].trim();
-      if (text.length > LIMITS[field]) {
-        throw httpError(400, `${label} can be at most ${LIMITS[field]} characters (it has ${text.length}).`);
+      const text = body.pushText.trim();
+      if (text.length > MAX_TEXT_LENGTH) {
+        throw httpError(400, `The push message can be at most ${MAX_TEXT_LENGTH} characters (it has ${text.length}).`);
       }
       const unknown = unknownTags(text);
       if (unknown.length > 0) {
         throw httpError(400,
-          `${label} uses ${unknown.length === 1 ? "a merge tag" : "merge tags"} we don't know: ${unknown.join(" ")}. ` +
+          `The push message uses ${unknown.length === 1 ? "a merge tag" : "merge tags"} we don't know: ${unknown.join(" ")}. ` +
           `You can use ${MERGE_TAGS.map((tag) => `{${tag}}`).join(", ")}.`);
       }
-      updates.push([SETTING_KEYS[field], text]);
+      updates.push([SETTING_KEYS.pushText, text]);
     }
     if (body.pushCap !== undefined) {
       const cap = parseCap(body.pushCap);
@@ -381,59 +357,37 @@ class CongratsService {
     return this.adminState();
   }
 
-  // Everything the /admin/congrats page shows. Never contains a key.
+  // What the support site's Notifications admin shows (GET
+  // /admin/api/congrats). Never contains a key, a player name or an entry id.
   async adminState() {
     const settings = await this.getSettings();
     const today = londonDate(this.now());
-    const [sentToday, recent, lastSent, bellTest, pushTest] = await Promise.all([
+    const [sentToday, recent, lastSent, pushTest] = await Promise.all([
       this.storage.countCongratsPushes(today),
       this.storage.listCongrats(20),
       this.storage.lastCongratsSent(),
-      this.storage.getSetting(SETTING_KEYS.lastBellTest),
       this.storage.getSetting(SETTING_KEYS.lastPushTest)
     ]);
     const sample = this.sampleValues();
-    const state = {
-      settings,
-      defaults: {
-        bellTitle: DEFAULT_BELL_TITLE,
-        bellText: DEFAULT_BELL_TEXT,
-        pushText: DEFAULT_TEXT,
-        pushCap: this.dailyCap
-      },
-      limits: { ...LIMITS, merged: MERGED_MAX_LENGTH, pushCapMax: MAX_PUSH_CAP },
+    const lastTest = safeJson(pushTest);
+    return {
+      settings: { pushMode: settings.pushMode, pushText: settings.pushText },
+      defaultPushText: DEFAULT_TEXT,
       mergeTags: MERGE_TAGS.map((tag) => ({ tag: `{${tag}}`, meaning: MERGE_TAG_INFO[tag], example: sample[tag] })),
-      sample,
+      maxTextLength: MAX_TEXT_LENGTH,
       delayMinutes: this.delaySeconds / 60,
-      testThrottleSeconds: TEST_THROTTLE_SECONDS,
-      bell: {
-        configured: this.supportNotifier.configured,
-        mode: settings.bellMode,
-        buttonLabel: BELL_BUTTON_LABEL,
-        preview: {
-          title: mergeText(settings.bellTitle, sample),
-          message: mergeText(settings.bellText, sample)
-        },
-        lastSent: lastSent.bell,
-        lastTest: safeJson(bellTest)
-      },
       push: {
         configured: this.pushConfigured,
-        mode: settings.pushMode,
-        heading: PUSH_HEADING,
-        appName: PUSH_APP_NAME,
         segment: this.pushSegment,
         testSegment: this.pushTestSegment,
         sentToday,
         dailyCap: settings.pushCap,
-        preview: mergeText(settings.pushText, sample),
-        lastSent: lastSent.push,
-        lastTest: safeJson(pushTest)
+        defaultCap: this.dailyCap,
+        lastSent: lastSent && lastSent.push ? { at: lastSent.push.at, position: lastSent.push.position } : null,
+        lastTest: lastTest && typeof lastTest === "object" ? { at: lastTest.at, result: lastTest.result } : null
       },
       recent: recent.map(publicRow)
     };
-    state.summary = summarise(state);
-    return state;
   }
 
   sampleValues() {
@@ -533,7 +487,7 @@ class CongratsService {
     }
 
     const settings = await this.getSettings();
-    const bell = await this.sendBell(settings.bellMode, settings, row.entryId, row.publicKey, values);
+    const bell = await this.sendBell(row.entryId, row.publicKey, values);
     const push = await this.sendPush(settings.pushMode, settings, `leaderboard-top10:${row.entryId}`, values);
 
     await this.storage.finishCongrats(row.id, {
@@ -570,31 +524,20 @@ class CongratsService {
     return { cancelled: reason };
   }
 
-  // "Test bell" / "Test push" on the admin page: sample values, the SAVED
-  // texts, whatever the switches say (and, for the push, the daily limit).
-  // channel: "bell" (test_only: the support site's test depots) or "push"
-  // (the test segment). One test per kind per 20 s (429 otherwise).
-  async sendTest(channel) {
-    if (!["bell", "push"].includes(channel)) {
-      throw httpError(404, "Unknown test.");
-    }
+  // "Test push": sample values and the SAVED push text, to the test segment
+  // only, whatever the switch and the daily limit say. One test every 20 s
+  // (429 otherwise). Resolves { result, text }.
+  async sendTestPush() {
     const now = this.now();
-    const waited = now - this.lastTestAt[channel];
+    const waited = now - this.lastTestAt;
     if (waited < TEST_THROTTLE_SECONDS) {
-      throw httpError(429, `Please wait ${Math.ceil(TEST_THROTTLE_SECONDS - waited)} seconds before the next test ${channel}.`);
+      throw httpError(429, `Please wait ${Math.ceil(TEST_THROTTLE_SECONDS - waited)} seconds before the next test push.`);
     }
-    this.lastTestAt[channel] = now;
+    this.lastTestAt = now;
     const ref = `test-${crypto.randomUUID()}`;
     const values = this.sampleValues();
     const settings = await this.getSettings();
-    let bell = "";
-    let push = "";
-    if (channel === "bell") {
-      bell = await this.sendBell("on", settings, ref, "", values, { test: true });
-    } else {
-      push = await this.sendPush("on", settings, `leaderboard-top10:${ref}`, values, { test: true });
-    }
-    const result = channel === "bell" ? bell : push;
+    const result = await this.sendPush("on", settings, `leaderboard-top10:${ref}`, values, { test: true });
     await this.storage.recordCongratsTest({
       entryId: ref,
       createdAt: now,
@@ -602,57 +545,43 @@ class CongratsService {
       scoreText: values.score,
       position: values.position,
       country: values.country,
-      bellResult: bell,
-      pushResult: push,
+      bellResult: "",
+      pushResult: result,
       pushDate: londonDate(now)
     });
-    await this.storage.setSetting(
-      channel === "bell" ? SETTING_KEYS.lastBellTest : SETTING_KEYS.lastPushTest,
-      JSON.stringify({ at: now, result }),
-      now
-    );
+    await this.storage.setSetting(SETTING_KEYS.lastPushTest, JSON.stringify({ at: now, result }), now);
     if (result === "test") {
-      const where = channel === "bell" ? "bell (depot 5000 only)" : `app push ("${this.pushTestSegment}" only)`;
-      await this.teamLine(`TEST: Leaderboard: test ${where} sent for ${values.name}, ${values.score}, now ${values.position}`);
+      await this.teamLine(`TEST: Leaderboard: test app push ("${this.pushTestSegment}" only) sent for ${values.name}, ${values.score}, now ${values.position}`);
     }
-    const sent = channel === "bell"
-      ? { title: mergeText(settings.bellTitle, values), message: mergeText(settings.bellText, values) }
-      : { heading: PUSH_HEADING, message: mergeText(settings.pushText, values) };
-    return { channel, result, sent };
+    return { result, text: mergeText(settings.pushText, values) };
   }
 
   // --- Bell (support site) ------------------------------------------------------
 
-  // "off" | "test" (test bell: delivered to the test depots only) | "sent" |
-  // "automation off" (the support site's "New high score" automation is
-  // switched off) | "failed".
-  async sendBell(mode, settings, entryId, publicKey, values, { test = false } = {}) {
-    if (mode !== "on") {
-      return "off";
-    }
+  // "sent" | "automation off" (the support site's "New high score" switch is
+  // Off: normal, not a problem) | "off" (NOTIFICATIONS_EVENT_SECRET not set) |
+  // "failed". Never test_only: the support site does its own bell tests.
+  async sendBell(entryId, publicKey, values) {
     if (!this.supportNotifier.configured) {
       // Logs "notifications: off (no secret)" once.
       await this.supportNotifier.send("high_score_approved");
       return "off";
     }
-    const key = test
-      ? `leaderboard:top10-test:${entryId}`
-      : `leaderboard:top10:${shortId(publicKey)}:${entryId}`;
-    // title / message: fully merged, so the support site's template can be
-    // just "{title}" and "{message}".
+    const key = `leaderboard:top10:${shortId(publicKey)}:${entryId}`;
+    // The support site fills its own template from these.
     const data = {
-      player_name: values.name,
       name: values.name,
+      player_name: values.name,
       score: values.score,
       position: values.position,
       country: values.country,
       entry_id: entryId,
-      title: mergeText(settings.bellTitle, values),
-      message: mergeText(settings.bellText, values)
+      link: values.link
     };
-    const result = await this.supportNotifier.send("high_score_approved", key, data, { testOnly: test });
+    const result = await this.supportNotifier.send("high_score_approved", key, data);
     if (result === "skipped_off") {
-      // Delivered, but the support site's "New high score" automation is off.
+      // Delivered, but the support site's switch is Off. Delivery works, so a
+      // past delivery problem counts as fixed.
       await this.problem(BELL_ALERT_KEY, false, () => "", BELL_FIXED);
       return "automation off";
     }
@@ -662,10 +591,7 @@ class CongratsService {
       `(${result === "rejected" ? "the support site refused it: check NOTIFICATIONS_EVENT_SECRET on both apps" : "the support site did not answer after 3 tries"}). ` +
       "Check the support site is up and the leaderboard logs ([notify]).",
     BELL_FIXED);
-    if (!ok) {
-      return "failed";
-    }
-    return test ? "test" : "sent";
+    return ok ? "sent" : "failed";
   }
 
   // --- Push (OneSignal) ---------------------------------------------------------
@@ -687,7 +613,7 @@ class CongratsService {
     if (!test) {
       const sent = await this.storage.countCongratsPushes(londonDate(this.now()));
       if (sent >= settings.pushCap) {
-        console.log(`[congrats] push: daily limit of ${settings.pushCap} reached; bell only.`);
+        console.log(`[congrats] push: daily limit of ${settings.pushCap} reached; no push.`);
         return "capped";
       }
     }
@@ -769,9 +695,10 @@ class CongratsService {
     }
   }
 
-  // One line to #depot-alerts (team channel) per real congratulations: the
-  // daily-limit line when the push was skipped by the limit, else a line when
-  // something went out.
+  // At most one line to #depot-alerts (team channel) per real
+  // congratulations: the daily-limit line when the push was skipped by the
+  // limit, else a line only when something actually went out (bell shown or
+  // push sent). Bell switched off on the support site + push Off = no line.
   async report(values, bell, push, cap) {
     if (push === "capped") {
       return this.teamLine(cappedLine(values, bell, cap));
@@ -779,7 +706,7 @@ class CongratsService {
     if (bell !== "sent" && push !== "sent") {
       return false;
     }
-    const bellLabel = { sent: "on", off: "off" }[bell] || bell;
+    const bellLabel = BELL_LABELS[bell] || bell;
     return this.teamLine(`Leaderboard: congratulations sent for ${values.name}, ${values.score}, now ${values.position} ` +
       `(bell: ${bellLabel}, push: ${push})`);
   }
@@ -793,63 +720,33 @@ class CongratsService {
   }
 }
 
+// Bell results as the team line shows them.
+const BELL_LABELS = { sent: "on", "automation off": "off", off: "not connected" };
+
 // "Top-10 push skipped for Ann (3rd): today's limit of 2 app pushes is used
 // up. The support-site bell still went out."
 function cappedLine(values, bell, cap) {
   const bellPart = {
     sent: "The support-site bell still went out.",
-    off: "The support-site bell is switched off, so nothing went out.",
-    "automation off": "The support-site bell did not show either (the support site's \"New high score\" automation is off).",
+    off: "The support-site bell is not connected (NOTIFICATIONS_EVENT_SECRET is not set), so nothing went out.",
+    "automation off": "The support-site bell is switched off (support site Notifications admin), so nothing went out.",
     failed: "The support-site bell failed too (see #system-alerts)."
   }[bell] || `Support-site bell: ${bell}.`;
   return `Top-10 push skipped for ${values.name} (${values.position}): today's limit of ${cap} app ` +
     `push${cap === 1 ? " is" : "es is"} used up. ${bellPart}`;
 }
 
-// The plain-English summary at the top of the admin page.
-function summarise(state) {
-  const bellOn = state.settings.bellMode === "on";
-  const pushOn = state.settings.pushMode === "on";
-  const cap = state.settings.pushCap;
-  const how = `When an entry you approve puts someone in the top 10, we wait ${state.delayMinutes} minutes, ` +
-    "check they're still in the top 10 (and that the same player hasn't already been congratulated for an equal " +
-    "or better place), then send: a bell on the support site to every customer who logs in there, and a push to " +
-    `all app users (the "${state.push.segment}" segment), at most ${cap} push${cap === 1 ? "" : "es"} a day; ` +
-    "after that, only the bell.";
-  let now;
-  if (!bellOn && !pushOn) {
-    now = "Right now: bell Off, push Off, so nothing is sent.";
-  } else if (bellOn && pushOn) {
-    now = "Right now: bell On, push On.";
-  } else if (bellOn) {
-    now = "Right now: bell On, push Off, so only the bell is sent.";
-  } else {
-    now = "Right now: bell Off, push On, so only the app push is sent.";
-  }
-  const gaps = [];
-  if (bellOn && !state.bell.configured) {
-    gaps.push("the bell is not connected (NOTIFICATIONS_EVENT_SECRET is not set), so no bell reaches the support site");
-  }
-  if (pushOn && !state.push.configured) {
-    gaps.push("app pushes are not connected (ONESIGNAL_APP_ID or ONESIGNAL_API_KEY is not set), so no push goes out");
-  }
-  return { how, now: gaps.length ? `${now} But ${gaps.join("; and ")}.` : now };
-}
-
+// One row of the recent list for the support site's admin: counts and
+// places only, never a player name, score or entry id.
 function publicRow(row) {
   return {
-    entryRef: row.isTest ? "test" : shortId(row.entryId),
+    at: row.processedAt || row.createdAt,
     isTest: row.isTest,
     status: row.status,
     reason: row.reason,
-    name: row.name,
-    score: row.scoreText,
     position: row.position,
     bell: row.bellResult,
-    push: row.pushResult,
-    createdAt: row.createdAt,
-    dueAt: row.dueAt,
-    processedAt: row.processedAt
+    push: row.pushResult
   };
 }
 
@@ -899,7 +796,6 @@ module.exports = {
   mergeText,
   stableUuid,
   londonDate,
-  modeLabel,
   parseMode,
   DEFAULT_TEXT,
   DEFAULT_PUSH_SEGMENT,
@@ -911,8 +807,7 @@ module.exports = {
   unknownTags,
   parseCap,
   cappedLine,
-  DEFAULT_BELL_TITLE,
-  DEFAULT_BELL_TEXT,
   DEFAULT_GAME_LINK,
-  MERGE_TAGS
+  MERGE_TAGS,
+  MAX_TEXT_LENGTH
 };

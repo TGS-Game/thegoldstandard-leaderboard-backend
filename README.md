@@ -86,7 +86,10 @@ http://localhost:8787
 - `CONGRATS_DELAY_MINUTES`: Default `10`. Minutes between an approval and the
   top-10 re-check + send.
 - `PUSH_DAILY_CAP`: Default `2`. Default daily push limit (real app pushes per
-  Europe/London day) until a limit is saved on `/admin/congrats`.
+  Europe/London day) until a limit is saved through the settings API.
+- `LEADERBOARD_CONGRATS_TOKEN`: Optional. Server-to-server Bearer token for the
+  support site's Notifications admin (same value there). It opens only the three
+  congratulations routes below, nothing else. Unset: that door is closed.
 - `GAME_LINK_URL`: Optional. The `{link}` merge tag. Default
   `https://support.thegoldstandard.com/auvesta/switchmax-game.html`.
 - `ONESIGNAL_APP_ID`, `ONESIGNAL_API_KEY`: Optional. The SwitchMax app's OneSignal
@@ -160,57 +163,71 @@ better one:
 Values: name = display name; score = the username's last part plus `g`
 (`2.25g`; else score / 100); country = the middle part; position = `1st`..`10th`.
 
-**Bell**: one `high_score_approved` event to the support site
-(`SUPPORT_NOTIFY_URL`, `Authorization: Bearer NOTIFICATIONS_EVENT_SECRET`):
+**Bell**: one `high_score_approved` event to the support site, every time the
+re-check passes (`SUPPORT_NOTIFY_URL`, `Authorization: Bearer
+NOTIFICATIONS_EVENT_SECRET`):
 
 ```json
 { "type": "high_score_approved",
   "idempotency_key": "leaderboard:top10:<first 8 of publicKey>:<entry id>",
-  "data": { "player_name": "Test Player", "name": "Test Player", "score": "2.25g",
+  "data": { "name": "Test Player", "player_name": "Test Player", "score": "2.25g",
             "position": "3rd", "country": "United Kingdom", "entry_id": "<entry id>",
-            "title": "New SwitchMax high score!",
-            "message": "Congratulations to Test Player, 2.25g, now 3rd on the leaderboard!" } }
+            "link": "https://support.thegoldstandard.com/auvesta/switchmax-game.html" } }
 ```
 
-`title` and `message` are the admin page's texts, fully merged, so the support
-site's "New high score" template can be just `{title}` / `{message}`. Real
-approvals never carry `test_only`; only the admin page's "Test bell" does
-(`test_only: true`, the support site's test depots only).
-5 s timeout, up to 3 tries on network errors and 5xx, no retry on 4xx.
+The support site owns the bell: its Notifications admin has the On/Off switch
+and the title/text template (filled from these values). When its switch is Off
+it answers `{"status":"skipped_off"}`: that is normal (recorded as
+"automation off"), never an alert. Real approvals never carry `test_only`; bell
+tests are done on the support site. 5 s timeout, up to 3 tries on network
+errors and 5xx, no retry on 4xx.
 
 **App push** (OneSignal): `POST https://api.onesignal.com/notifications?c=push`,
 `Authorization: Key ONESIGNAL_API_KEY`, body `app_id`, `contents.en` (the push
 message, merged), `headings.en` "SwitchMax leaderboard", `included_segments`
-(`PUSH_SEGMENT`; the admin page's "Test push" uses `PUSH_TEST_SEGMENT`) and a
-stable UUID `idempotency_key` per entry. 10 s timeout, up to 3 tries on network
-errors, 5xx and 429 (`Retry-After` respected). At most the daily limit (admin
-page, 0-20; default `PUSH_DAILY_CAP`, 2) real pushes per Europe/London day;
-after that only the bell goes ("capped"). Test pushes do not count.
+(`PUSH_SEGMENT`; "Test push" uses `PUSH_TEST_SEGMENT`) and a stable UUID
+`idempotency_key` per entry. 10 s timeout, up to 3 tries on network errors, 5xx
+and 429 (`Retry-After` respected). Push switch On/Off (default Off; an old
+stored "test" counts as Off). At most the daily limit (0-20; default
+`PUSH_DAILY_CAP`, 2) real pushes per Europe/London day; after that no push
+("capped"). Test pushes do not count.
 
-**Merge tags** in every text: `{name}` `{country}` `{score}` `{position}`
-`{link}` (`GAME_LINK_URL`, default the game page on the support site). Saving a
-text with any other `{tag}` is refused (400). Merged texts are cut at 300
-characters (the support site's limit per value).
+**Merge tags** in the push message (max 200 characters): `{name}` `{country}`
+`{score}` `{position}` `{link}` (`GAME_LINK_URL`, default the game page on the
+support site). Saving a text with any other `{tag}` is refused (400). Merged
+texts are cut at 300 characters.
 
-**Admin page** `GET /admin/congrats` (same auth and headers as `/admin`; the hub
-opens it with `/sso?next=/admin/congrats`): On/Off switches (default Off; an old
-stored "Test only" counts as Off), bell title (max 120) and message (max 280),
-push message (max 200), daily push limit, live previews, test buttons, last 20.
-Admin API (session or token; POSTs must be JSON): `GET /admin/api/congrats`,
-`POST /admin/api/congrats/settings`
-`{bellMode, pushMode, bellTitle, bellText, pushText, pushCap}`,
-`POST /admin/api/congrats/test-bell`, `POST /admin/api/congrats/test-push`
-(sample values, saved texts, whatever the switches say; one per kind per 20 s).
+**Settings API**, used server-to-server by the support site's Notifications
+admin with `Authorization: Bearer LEADERBOARD_CONGRATS_TOKEN` (constant-time
+check; 60 calls a minute; wrong tokens limited per IP; the token works on these
+three routes only). An admin session or `ADMIN_TOKEN` works here too. POSTs
+must be JSON; errors answer `{ "error": "..." }`.
+
+- `GET /admin/api/congrats`: `{ settings: { pushMode, pushText },
+  defaultPushText, mergeTags: [{ tag, meaning, example }], maxTextLength,
+  delayMinutes, push: { configured, segment, testSegment, sentToday, dailyCap,
+  defaultCap, lastSent: { at, position } | null, lastTest: { at, result } | null },
+  recent: [{ at, isTest, status, reason, position, bell, push }] }` (last 20; no
+  player names or entry ids).
+- `POST /admin/api/congrats/settings` `{ pushMode?, pushText?, pushCap? }`:
+  the same state; 400 on bad input (nothing saved).
+- `POST /admin/api/congrats/test-push` `{}`: `{ result, text }` (sample values,
+  saved text, `PUSH_TEST_SEGMENT` only, whatever the switch and limit say); 429
+  within 20 s of the last one.
+
+There is no settings page here: `GET /admin/congrats` redirects to `/admin`, and
+`/sso` only sends the browser to `/admin`.
 
 **Slack** (#depot-alerts, `SLACK_WEBHOOK_URL`): one line per congratulations
-that went out ("Leaderboard: congratulations sent for <name>, <score>, now
-<position> (bell: on|off, push: sent|off|...)"); when the daily limit stopped
-the push, instead one line "Top-10 push skipped for <name> (<position>): today's
-limit of <N> app pushes is used up. The support-site bell still went out.";
-tests post a "TEST: ..." line. A bell or push that failed goes to
-#system-alerts (one alert per problem, then one "fixed").
+that actually went out (bell shown or push sent): "Leaderboard: congratulations
+sent for <name>, <score>, now <position> (bell: on|off, push: sent|off|...)".
+When the daily limit stopped the push, instead one line "Top-10 push skipped for
+<name> (<position>): today's limit of <N> app pushes is used up. ..." (with what
+happened to the bell). Nothing is posted when the support site's bell switch is
+Off and the push is Off. Test pushes post a "TEST: ..." line. A bell or push
+that failed goes to #system-alerts (one alert per problem, then one "fixed").
 
-Postgres only: on SQLite the feature is off and the admin section says so.
+Postgres only: on SQLite the feature is off and the API answers 404.
 
 ## Health Check
 
@@ -246,7 +263,9 @@ Verifies a short-lived JWT minted by the hub:
 - `exp`: short-lived (~60s)
 - `jti`: unique, one-time-use (replays are rejected)
 
-On success the service sets the session cookie and `302`s to `/admin`. Any
+On success the service sets the session cookie and `302`s to `/admin` (an
+optional `next` may only be `/admin`, or the old `/admin/congrats`, which also
+lands on `/admin`; anything else is a `400`). Any
 failure returns `401`. The token is never logged. Admin pages
 (`/admin`, `/admin/login`, `/sso`) send `Content-Security-Policy: frame-ancestors
 <HUB_ORIGIN>`; game-facing endpoints are never framed or gated.

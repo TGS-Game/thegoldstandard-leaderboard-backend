@@ -135,15 +135,21 @@ module.exports = {
     // Blank = https://support.thegoldstandard.com/api/notifications/events
     url: process.env.SUPPORT_NOTIFY_URL || ""
   },
+  // Server-to-server token the support site's Notifications admin uses to read
+  // and change the push settings and send a test push (Authorization: Bearer,
+  // only on /admin/api/congrats, /settings and /test-push). Unset = that door
+  // is closed (admin sessions still work there).
+  congratsToken: (process.env.LEADERBOARD_CONGRATS_TOKEN || "").trim(),
   // Top-10 congratulations when an admin approves an entry (src/congrats.js).
-  // The On / Off switches, texts and daily push limit are set on the admin
-  // page /admin/congrats (stored in Postgres), not here.
+  // The push switch, push text and daily push limit are set from the support
+  // site's Notifications admin (stored in Postgres), not here. The bell's
+  // switch and texts live on the support site.
   congrats: {
     // Minutes between the approval and the re-check + send.
     delayMinutes: parseNonNegativeInt(process.env.CONGRATS_DELAY_MINUTES, 10),
     // Default for the daily push limit (most real app pushes per
-    // Europe/London day; the rest get the bell only). A limit saved on the
-    // admin page (/admin/congrats, 0-20) replaces it.
+    // Europe/London day; the rest get the bell only). A limit saved from the
+    // support site's Notifications admin (0-20) replaces it.
     pushDailyCap: parseNonNegativeInt(process.env.PUSH_DAILY_CAP, 2),
     // The game on the support site: the {link} merge tag.
     gameLinkUrl: (process.env.GAME_LINK_URL || "").trim() || "https://support.thegoldstandard.com/auvesta/switchmax-game.html",

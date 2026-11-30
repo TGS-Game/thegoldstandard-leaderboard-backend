@@ -9,9 +9,17 @@ const { RateLimiter, rateLimitMiddleware } = require("./rate-limit");
 
 const MAX_META_IP_LENGTH = 200;
 
-// Where GET /sso may send the browser after signing in (?next=). Exact
-// matches only, so it can never redirect off this app.
-const SSO_NEXT_PATHS = ["/admin", "/admin/congrats"];
+// Where GET /sso may send the browser after signing in (?next=): only /admin.
+// "/admin/congrats" (the old standalone settings page, now removed) is still
+// accepted from older hub links and lands on /admin too. Exact matches only,
+// so it can never redirect off this app.
+const SSO_NEXT_PATHS = { "/admin": "/admin", "/admin/congrats": "/admin" };
+
+// Server-to-server calls from the support site's Notifications admin (Bearer
+// LEADERBOARD_CONGRATS_TOKEN): at most this many per minute (all callers).
+const CONGRATS_BEARER_PER_MINUTE = 60;
+// Requests carrying a wrong Bearer on those routes: per IP per minute.
+const CONGRATS_BAD_BEARER_PER_MINUTE = 20;
 const MAX_META_USER_AGENT_LENGTH = 300;
 
 // Shown instead of the password login form when DIRECT_ADMIN_LOGIN is off.
@@ -281,6 +289,115 @@ function createApp(service, config) {
     res.status(403).type("html").send(HUB_SIGN_IN_PAGE);
   }
 
+  // --- Top-10 congratulations API (push settings + test push) ---------------
+  // Used server-to-server by the support site's Notifications admin with
+  // `Authorization: Bearer <LEADERBOARD_CONGRATS_TOKEN>`. That token opens
+  // ONLY these three routes (every other admin route ignores it); admin
+  // sessions and ADMIN_TOKEN still work here too. The token is never logged.
+  const congratsTokenEnabled = Boolean(config.congratsToken)
+    && !(config.adminToken && auth.timingSafeEqualStrings(config.congratsToken, config.adminToken));
+  if (config.congratsToken && !congratsTokenEnabled) {
+    console.warn("[congrats-api] LEADERBOARD_CONGRATS_TOKEN equals ADMIN_TOKEN, so it is ignored; give it its own value.");
+  }
+  const congratsLimiter = new RateLimiter();
+
+  function bearerFrom(req) {
+    const header = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    return header.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : "";
+  }
+
+  function hasValidCongratsToken(req) {
+    if (!congratsTokenEnabled) {
+      return false;
+    }
+    const supplied = bearerFrom(req);
+    return Boolean(supplied) && auth.timingSafeEqualStrings(supplied, config.congratsToken);
+  }
+
+  // Auth + rate limit for the three congrats routes. Sets req.congratsBearer
+  // when the support site's token was used.
+  function requireCongratsAuth(req, res, next) {
+    if (hasValidCongratsToken(req)) {
+      const wait = congratsLimiter.hit("congrats-bearer|global", { max: CONGRATS_BEARER_PER_MINUTE, windowSeconds: 60 });
+      if (wait > 0) {
+        if (congratsLimiter.wasFirstOver("congrats-bearer|global")) {
+          console.warn(`[congrats-api] over ${CONGRATS_BEARER_PER_MINUTE} calls a minute; answering 429.`);
+        }
+        res.setHeader("Retry-After", String(wait));
+        next(createHttpError(429, "Too many requests."));
+        return;
+      }
+      req.congratsBearer = true;
+      next();
+      return;
+    }
+    if (isAdminAuthorized(req)) {
+      next();
+      return;
+    }
+    if (bearerFrom(req)) {
+      const ip = req.ip || (req.socket && req.socket.remoteAddress) || "unknown";
+      const wait = congratsLimiter.hit(`congrats-bad|${ip}`, { max: CONGRATS_BAD_BEARER_PER_MINUTE, windowSeconds: 60 });
+      if (wait > 0) {
+        res.setHeader("Retry-After", String(wait));
+        next(createHttpError(429, "Too many requests."));
+        return;
+      }
+    }
+    next(createHttpError(401, "Unauthorized."));
+  }
+
+  // POSTs: JSON only, so a cross-site form post with an admin's cookie cannot
+  // change a switch or send a test (a JSON POST from another origin needs a
+  // CORS preflight). Server-to-server calls send JSON as well.
+  function requireJson(req, _res, next) {
+    if (!req.is("application/json")) {
+      next(createHttpError(415, "Send JSON."));
+      return;
+    }
+    next();
+  }
+
+  if (adminEnabled || congratsTokenEnabled) {
+    // Push switch, push text, daily limit, delay, recent sends (positions and
+    // results only, no player names or entry ids).
+    app.get("/admin/api/congrats", requireCongratsAuth, async (_req, res, next) => {
+      try {
+        res.status(200).json(await service.getAdminCongrats());
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    // { pushMode?, pushText?, pushCap? } -> the same state. Bad values: 400.
+    app.post("/admin/api/congrats/settings", requireCongratsAuth, requireJson, async (req, res, next) => {
+      try {
+        res.status(200).json(await service.adminSaveCongratsSettings(req.body));
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    // Test push to PUSH_TEST_SEGMENT only. At most one every 20 s (429).
+    app.post("/admin/api/congrats/test-push", requireCongratsAuth, requireJson, async (_req, res, next) => {
+      try {
+        res.status(200).json(await service.adminSendCongratsTestPush());
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    // Errors on these routes answer JSON { error } (the support site shows it).
+    app.use("/admin/api/congrats", (error, _req, res, _next) => {
+      const status = error.status || error.statusCode || 500;
+      if (status >= 500) {
+        console.error(error);
+      }
+      const message = status >= 500 ? "Internal server error." : (error.expose === false ? "Bad request." : error.message || "Bad request.");
+      res.status(status).json({ error: message });
+    });
+  }
+
   if (adminEnabled) {
     const publicDir = path.join(__dirname, "..", "public");
     const loginFormParser = express.urlencoded({ extended: false });
@@ -341,11 +458,11 @@ function createApp(service, config) {
 
         let next = "/admin";
         if (req.query.next !== undefined) {
-          if (typeof req.query.next !== "string" || !SSO_NEXT_PATHS.includes(req.query.next)) {
+          if (typeof req.query.next !== "string" || !Object.prototype.hasOwnProperty.call(SSO_NEXT_PATHS, req.query.next)) {
             res.status(400).type("text/plain").send("Bad request.");
             return;
           }
-          next = req.query.next;
+          next = SSO_NEXT_PATHS[req.query.next];
         }
 
         const headerAuth = req.headers.authorization || "";
@@ -392,18 +509,11 @@ function createApp(service, config) {
       res.sendFile(path.join(publicDir, "admin.html"));
     });
 
-    // --- Top-10 congratulations page (same auth and headers as /admin) -----
-    app.get("/admin/congrats", (req, res) => {
+    // The old standalone congratulations page is gone (its settings now live
+    // in the support site's Notifications admin): old links land on /admin.
+    app.get("/admin/congrats", (_req, res) => {
       setAdminPageHeaders(res);
-      if (!isAdminAuthorized(req)) {
-        if (sessionEnabled || !directLoginEnabled) {
-          res.redirect(302, "/admin/login");
-        } else {
-          res.status(401).type("text/plain").send("Unauthorized.");
-        }
-        return;
-      }
-      res.sendFile(path.join(publicDir, "admin-congrats.html"));
+      res.redirect(302, "/admin");
     });
 
     // --- Admin API (requires session or token) -----------------------------
@@ -504,44 +614,6 @@ function createApp(service, config) {
         next(error);
       }
     });
-
-    // Top-10 congratulations (/admin/congrats): switches, texts, daily push
-    // limit, recent sends, test bell / test push.
-    app.get("/admin/api/congrats", async (_req, res, next) => {
-      try {
-        res.status(200).json(await service.getAdminCongrats());
-      } catch (error) {
-        next(error);
-      }
-    });
-
-    // JSON only (as the outbox routes), so a cross-site form post with the
-    // admin's cookie cannot change a switch or send a test. Bad values: 400.
-    app.post("/admin/api/congrats/settings", async (req, res, next) => {
-      try {
-        if (!req.is("application/json")) {
-          throw createHttpError(415, "Send JSON.");
-        }
-        res.status(200).json(await service.adminSaveCongratsSettings(req.body));
-      } catch (error) {
-        next(error);
-      }
-    });
-
-    // Test bell (test_only: depot 5000) / test push (the test segment). At
-    // most one per kind every 20 s (429).
-    for (const channel of ["bell", "push"]) {
-      app.post(`/admin/api/congrats/test-${channel}`, async (req, res, next) => {
-        try {
-          if (!req.is("application/json")) {
-            throw createHttpError(415, "Send JSON.");
-          }
-          res.status(200).json(await service.adminSendCongratsTest(channel));
-        } catch (error) {
-          next(error);
-        }
-      });
-    }
 
     app.post("/admin/api/entries", async (req, res, next) => {
       try {

@@ -417,15 +417,17 @@ async function main() {
     const wrongSecret = await request(base, { path: `/sso?token=${mintJwt({ secret: "attacker-secret", jti: "jti-secret" })}` });
     check("wrong signing secret -> 401", wrongSecret.status === 401, `status=${wrongSecret.status}`);
 
-    // ?next= : only /admin and /admin/congrats, exact match.
+    // ?next= : only /admin (exact match). The old "/admin/congrats" (removed
+    // page; older hub links) is accepted but also lands on /admin.
     const toCongrats = await request(base, { path: `/sso?token=${mintJwt({ jti: "jti-next-congrats" })}&next=${encodeURIComponent("/admin/congrats")}` });
     const congratsCookie = sessionCookiePair(toCongrats.setCookie);
-    check("SSO next=/admin/congrats -> 302 /admin/congrats + cookie", toCongrats.status === 302 && toCongrats.headers.location === "/admin/congrats" && Boolean(congratsCookie), `status=${toCongrats.status} loc=${toCongrats.headers.location}`);
+    check("SSO next=/admin/congrats (legacy) -> 302 /admin + cookie", toCongrats.status === 302 && toCongrats.headers.location === "/admin" && Boolean(congratsCookie), `status=${toCongrats.status} loc=${toCongrats.headers.location}`);
     const toAdmin = await request(base, { path: `/sso?token=${mintJwt({ jti: "jti-next-admin" })}&next=/admin` });
     check("SSO next=/admin -> 302 /admin", toAdmin.status === 302 && toAdmin.headers.location === "/admin", `status=${toAdmin.status} loc=${toAdmin.headers.location}`);
     const badNexts = [
       "https://evil.example/", "//evil.example/admin", "/admin/congrats/../../x", "/admin/congrats?x=1", "/admin/api/congrats",
-      "/Admin/congrats", "/admin/", "", "/\\evil.example", "javascript:alert(1)", "/admin/congrats#x"
+      "/Admin/congrats", "/admin/", "", "/\\evil.example", "javascript:alert(1)", "/admin/congrats#x",
+      "/admin/login", "/admin/logout", "toString", "__proto__", "constructor", "hasOwnProperty"
     ];
     let allRefused = true;
     let detail = "";
@@ -436,25 +438,33 @@ async function main() {
         detail += ` ${JSON.stringify(next)}=${r.status}`;
       }
     }
-    check("SSO with any other next (open-redirect attempts) -> 400, no redirect, no cookie", allRefused, detail);
+    check("SSO with any other next (open-redirect attempts, prototype names) -> 400, no redirect, no cookie", allRefused, detail);
     const twoNexts = await request(base, { path: `/sso?token=${mintJwt({ jti: "jti-two-next" })}&next=/admin&next=/admin/congrats` });
     check("SSO with next given twice -> 400", twoNexts.status === 400 && !twoNexts.headers.location);
     // A refused next does not use up the one-time jti; the same token then works.
     const keep = mintJwt({ jti: "jti-next-kept" });
     const refusedFirst = await request(base, { path: `/sso?token=${keep}&next=${encodeURIComponent("https://evil.example/")}` });
-    const thenOk = await request(base, { path: `/sso?token=${keep}&next=/admin/congrats` });
-    check("bad next is refused before the token is checked (jti not used up)", refusedFirst.status === 400 && thenOk.status === 302 && thenOk.headers.location === "/admin/congrats", `status=${refusedFirst.status}/${thenOk.status}`);
-    const badTokenGoodNext = await request(base, { path: `/sso?token=${mintJwt({ sign: false, jti: "jti-next-tamper" })}&next=/admin/congrats` });
+    const thenOk = await request(base, { path: `/sso?token=${keep}&next=/admin` });
+    check("bad next is refused before the token is checked (jti not used up)", refusedFirst.status === 400 && thenOk.status === 302 && thenOk.headers.location === "/admin", `status=${refusedFirst.status}/${thenOk.status}`);
+    const badTokenGoodNext = await request(base, { path: `/sso?token=${mintJwt({ sign: false, jti: "jti-next-tamper" })}&next=/admin` });
     check("tampered token with a good next -> still 401", badTokenGoodNext.status === 401 && !badTokenGoodNext.headers.location);
-    const replayNext = await request(base, { path: `/sso?token=${keep}&next=/admin/congrats` });
+    const replayNext = await request(base, { path: `/sso?token=${keep}&next=/admin` });
     check("replayed jti with next -> 401", replayNext.status === 401);
 
-    // GET /admin/congrats: same auth and headers as /admin.
+    // The standalone /admin/congrats page is gone: old links go to /admin.
     const congratsPage = await request(base, { path: "/admin/congrats", cookie: congratsCookie });
-    check("GET /admin/congrats (SSO session) -> 200 page", congratsPage.status === 200 && /<title>Top-10 congratulations<\/title>/.test(congratsPage.body), `status=${congratsPage.status}`);
-    check("GET /admin/congrats sets CSP frame-ancestors = HUB_ORIGIN", congratsPage.headers["content-security-policy"] === `frame-ancestors ${HUB_ORIGIN}`);
+    check("GET /admin/congrats (SSO session) -> 302 /admin, no page", congratsPage.status === 302 && congratsPage.headers.location === "/admin" && !/Top-10 congratulations/.test(congratsPage.body), `status=${congratsPage.status}`);
+    check("GET /admin/congrats keeps CSP frame-ancestors = HUB_ORIGIN", congratsPage.headers["content-security-policy"] === `frame-ancestors ${HUB_ORIGIN}`);
     const congratsNoAuth = await request(base, { path: "/admin/congrats" });
-    check("GET /admin/congrats (unauth) -> 302 /admin/login, with CSP", congratsNoAuth.status === 302 && congratsNoAuth.headers.location === "/admin/login" && congratsNoAuth.headers["content-security-policy"] === `frame-ancestors ${HUB_ORIGIN}`, `status=${congratsNoAuth.status}`);
+    check("GET /admin/congrats (unauth) -> 302 /admin (which asks for sign-in)", congratsNoAuth.status === 302 && congratsNoAuth.headers.location === "/admin", `status=${congratsNoAuth.status}`);
+    const htmlGone = await request(base, { path: "/admin-congrats.html", cookie: congratsCookie });
+    check("the old page file is not served", htmlGone.status === 404, `status=${htmlGone.status}`);
+    const congratsApi = await request(base, { path: "/admin/api/congrats", cookie: congratsCookie });
+    check("admin session still works on GET /admin/api/congrats (200 JSON)", congratsApi.status === 200 && JSON.parse(congratsApi.body).settings.pushMode === "off", `status=${congratsApi.status}`);
+    const congratsSave = await request(base, { method: "POST", path: "/admin/api/congrats/settings", cookie: congratsCookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pushCap: 2 }) });
+    check("admin session still works on POST /admin/api/congrats/settings (JSON)", congratsSave.status === 200, `status=${congratsSave.status} ${congratsSave.body}`);
+    const adminPage = await request(base, { path: "/admin", cookie: congratsCookie });
+    check("/admin has no congratulations settings UI (no push/bell switches)", adminPage.status === 200 && !/congrats\/settings|test-push|test-bell|pushMode|bellMode/.test(adminPage.body), `status=${adminPage.status}`);
   }
 
   console.log("\n=== DIRECT_ADMIN_LOGIN switch ===");

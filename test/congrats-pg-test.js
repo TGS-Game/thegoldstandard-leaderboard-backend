@@ -74,13 +74,16 @@ async function main() {
   check("set + overwrite", (await storage.getSetting("congrats_bell_mode")) === "off");
 
   console.log("\n=== end to end on Postgres ===");
-  await storage.setSetting("congrats_bell_mode", "on", 3);
+  // Old bell rows stay in app_settings but are no longer read: the bell always
+  // goes, and the support site renders its own text.
+  await storage.setSetting("congrats_bell_mode", "off", 3);
   await storage.setSetting("congrats_bell_title", "Well done {name}!", 3);
   const bell = [];
   const config = {
     corsOrigin: "*",
     allowedPublicKeys: [],
     adminToken: ADMIN_TOKEN,
+    congratsToken: "pg-congrats-token",
     maxUsernameLength: 127,
     maxExtraLength: 100,
     observe: { enabled: false },
@@ -101,11 +104,16 @@ async function main() {
   });
   check("approval through the API: queued", res.status === 200 && JSON.parse(res.body).congrats === "queued", res.body);
   await service.congrats.kick();
-  check("bell sent (On: not test_only), with the saved title", bell.length === 1 && !("test_only" in bell[0]) && bell[0].data.position === "1st" && bell[0].data.score === "2.25g" && bell[0].data.title === "Well done Test Player!", JSON.stringify(bell));
-  const state = await service.getAdminCongrats();
-  check("admin state from Postgres", state.settings.bellMode === "on" && state.recent[0].name === "Test Player" && state.bell.lastSent && state.bell.lastSent.name === "Test Player");
-  await storage.setSetting("congrats_bell_mode", "test", 4);
-  check("legacy \"test\" in Postgres reads as Off", (await service.getAdminCongrats()).settings.bellMode === "off");
+  check("bell sent (old bell Off row ignored, never test_only), raw values + link, no title", bell.length === 1 && !("test_only" in bell[0]) && bell[0].data.position === "1st" && bell[0].data.score === "2.25g" && bell[0].data.name === "Test Player" && typeof bell[0].data.link === "string" && !("title" in bell[0].data), JSON.stringify(bell));
+  check("old bell rows left untouched", (await storage.getSetting("congrats_bell_mode")) === "off" && (await storage.getSetting("congrats_bell_title")) === "Well done {name}!");
+  const hub = { Authorization: "Bearer pg-congrats-token" };
+  const stateRes = await h.request(app.base, { path: "/admin/api/congrats", headers: hub });
+  const state = JSON.parse(stateRes.body);
+  check("state from Postgres via the congrats token: push Off, recent without names", stateRes.status === 200 && state.settings.pushMode === "off" && state.recent[0].position === "1st" && state.recent[0].bell === "sent" && !JSON.stringify(state.recent).includes("Test Player") && JSON.stringify(state.push.lastSent) === JSON.stringify({ at: 2410, position: "1st" }), stateRes.body);
+  const saved = await h.request(app.base, { method: "POST", path: "/admin/api/congrats/settings", headers: hub, body: { pushText: "Hi {name}", pushCap: 3 } });
+  check("settings saved to Postgres via the token", saved.status === 200 && (await storage.getSetting("congrats_push_text")) === "Hi {name}" && (await storage.getSetting("congrats_push_cap")) === "3" && (await storage.getSetting("congrats_push_mode")) === null);
+  await storage.setSetting("congrats_push_mode", "test", 4);
+  check("legacy push \"test\" in Postgres reads as Off", (await service.getAdminCongrats()).settings.pushMode === "off");
   await app.close();
   await storage.close();
   h.finish();
