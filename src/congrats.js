@@ -383,8 +383,8 @@ class CongratsService {
         sentToday,
         dailyCap: settings.pushCap,
         defaultCap: this.dailyCap,
-        lastSent: lastSent && lastSent.push ? { at: lastSent.push.at, position: lastSent.push.position } : null,
-        lastTest: lastTest && typeof lastTest === "object" ? { at: lastTest.at, result: lastTest.result } : null
+        lastSent: lastSent && lastSent.push ? { at: isoTime(lastSent.push.at), position: lastSent.push.position } : null,
+        lastTest: lastTest && typeof lastTest === "object" ? { at: isoTime(lastTest.at), result: lastTest.result } : null
       },
       recent: recent.map(publicRow)
     };
@@ -736,11 +736,19 @@ function cappedLine(values, bell, cap) {
     `push${cap === 1 ? " is" : "es is"} used up. ${bellPart}`;
 }
 
+// Times are stored as Unix seconds; the support site's admin reads ISO strings.
+function isoTime(t) {
+  if (t == null || t === "") return null;
+  const n = typeof t === "number" ? t : Number(t);
+  const ms = Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : Date.parse(String(t));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 // One row of the recent list for the support site's admin: counts and
 // places only, never a player name, score or entry id.
 function publicRow(row) {
   return {
-    at: row.processedAt || row.createdAt,
+    at: isoTime(row.processedAt || row.createdAt),
     isTest: row.isTest,
     status: row.status,
     reason: row.reason,

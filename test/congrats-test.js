@@ -728,7 +728,7 @@ async function main() {
     check("test push twice within 20 s: 429 { error }, nothing sent", again.status === 429 && /wait/.test(JSON.parse(again.body).error) && ctx.push.length === 1, `${again.status} ${again.body}`);
 
     const after = await getState(ctx);
-    check("last test: time + result", after.push.lastTest && after.push.lastTest.result === "test" && after.push.lastTest.at === T0, JSON.stringify(after.push.lastTest));
+    check("last test: time + result", after.push.lastTest && after.push.lastTest.result === "test" && after.push.lastTest.at === new Date(T0 * 1000).toISOString(), JSON.stringify(after.push.lastTest));
     check("test listed in recent (push row), not counted, not 'last sent'",
       after.recent.length === 1 && after.recent[0].isTest === true && after.recent[0].push === "test" && after.recent[0].bell === "" &&
       after.push.sentToday === 0 && after.push.lastSent === null, JSON.stringify(after.recent));
@@ -743,11 +743,11 @@ async function main() {
     await runDue(ctx);
     const st = await getState(ctx);
     check("last sent: the real one, time + position only (no name)",
-      JSON.stringify(st.push.lastSent) === JSON.stringify({ at: T0 + 3600 + 600, position: "1st" }), JSON.stringify(st.push.lastSent));
+      JSON.stringify(st.push.lastSent) === JSON.stringify({ at: new Date((T0 + 3600 + 600) * 1000).toISOString(), position: "1st" }), JSON.stringify(st.push.lastSent));
     const r0 = st.recent[0];
     check("recent: newest first, exactly {at, isTest, status, reason, position, bell, push}",
       JSON.stringify(Object.keys(r0).sort()) === JSON.stringify(["at", "bell", "isTest", "position", "push", "reason", "status"]) &&
-      r0.position === "1st" && r0.bell === "sent" && r0.push === "sent" && r0.isTest === false && r0.status === "done" && r0.at === T0 + 3600 + 600, JSON.stringify(r0));
+      r0.position === "1st" && r0.bell === "sent" && r0.push === "sent" && r0.isTest === false && r0.status === "done" && r0.at === new Date((T0 + 3600 + 600) * 1000).toISOString(), JSON.stringify(r0));
     const entry = (await ctx.storage.listEntries(KEY))[0];
     const recentText = JSON.stringify(st.recent);
     check("recent: no player names, scores, entry ids or GUIDs", !recentText.includes("Ann") && !recentText.includes("Test Player") && !recentText.includes("2.25") && !recentText.includes(entry.id) && !recentText.includes(entry.id.slice(0, 8)) && !recentText.includes("guid-"), recentText);
