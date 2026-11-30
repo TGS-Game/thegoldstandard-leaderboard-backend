@@ -316,7 +316,11 @@ status; `POST /admin/api/onboarding-outbox/retry` with JSON `{}` (or
 a fresh retry window; `POST /admin/api/onboarding-outbox/discard` with
 `{"status":"held"}` drops held rows (spam) without sending them.
 
-Slack (`SLACK_WEBHOOK_URL`, #depot-alerts): one message once any sign-up has
+Slack has two channels. Team alerts (a person must deal with sign-ups: the
+daily cap above, and a failed outbox write) go to `SLACK_WEBHOOK_URL`
+(#depot-alerts). System alerts go to `SLACK_SYSTEM_WEBHOOK_URL` (#system-alerts);
+if that is not set they go to `SLACK_WEBHOOK_URL` and one warning is logged.
+System alert: one message once any sign-up has
 waited more than `ONBOARD_ALERT_AFTER_MINUTES` (30), at most one reminder per
 24 h while it lasts, and one "fixed" message when the queue has drained. Alert
 state is in the `alert_state` table, so a restart neither repeats nor loses it.

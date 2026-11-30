@@ -124,6 +124,9 @@ module.exports = {
   onboardAlertAfterMinutes: parsePositiveInt(process.env.ONBOARD_ALERT_AFTER_MINUTES, 30),
   // Slack incoming webhook for #depot-alerts. Unset: alerts are only logged.
   slackWebhookUrl: process.env.SLACK_WEBHOOK_URL || "",
+  // Slack incoming webhook for #system-alerts (failures). Unset: system alerts
+  // go to SLACK_WEBHOOK_URL, with one warning in the log.
+  slackSystemWebhookUrl: process.env.SLACK_SYSTEM_WEBHOOK_URL || "",
   // Support site notifications: a "high_score_approved" event when a checked
   // game upload becomes the new #1 (see src/notify-support.js). No secret =
   // nothing is sent. Fire-and-forget; never affects the upload.

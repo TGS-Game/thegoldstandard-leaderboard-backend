@@ -30,7 +30,11 @@ class LeaderboardService {
       maskGuid: (publicKey, userGuid) => this.maskUserGuid(publicKey, userGuid)
     });
     this.uploadSession = resolveUploadSession(config, storage);
-    this.alerter = new Alerter({ storage, webhookUrl: config.slackWebhookUrl });
+    this.alerter = new Alerter({
+      storage,
+      webhookUrl: config.slackWebhookUrl,
+      systemWebhookUrl: config.slackSystemWebhookUrl
+    });
     // Durable outbox when the storage has it (Postgres); otherwise (SQLite,
     // tests' fake) the old direct fire-and-forget call is kept.
     this.onboarding = typeof storage.enqueueOnboarding === "function"

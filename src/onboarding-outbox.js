@@ -192,6 +192,7 @@ class OnboardingOutbox {
     const backlog = await this.storage.onboardingBacklog(now - this.alertAfterSeconds);
     await this.alerter.update(BACKLOG_ALERT_KEY, backlog.waiting > 0, {
       minSeconds: 0, // the 30-minute wait is already part of the condition
+      channel: "system", // onboarding-bridge failing: technical, #system-alerts
       problem: () => backlogMessage(backlog, this.alertAfterSeconds, this.retrySeconds),
       fixed: "Leaderboard: fixed. All waiting Switch Max sign-ups have now reached Pipedrive (onboarding-bridge accepted them)."
     });
