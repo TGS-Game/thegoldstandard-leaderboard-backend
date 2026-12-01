@@ -90,6 +90,7 @@ class PostgresStorage {
     await this.initializeUploadSessions();
     await this.initializeOnboardingOutbox();
     await this.initializeCongrats();
+    await this.initializeManualPush();
   }
 
   // Top-10 congratulations queue (one row per approved entry) and the small
@@ -252,6 +253,153 @@ class PostgresStorage {
       INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)
       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `, [key, String(value), at]);
+  }
+
+  // Manual app pushes from the support site's Notifications admin: the test
+  // phones list (names live only here) and one row per send (idempotency
+  // key, target, counts; no names). Only NEW tables.
+  async initializeManualPush() {
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS push_test_phones (
+        id BIGSERIAL PRIMARY KEY,
+        subscription_id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL DEFAULT '',
+        platform TEXT NOT NULL DEFAULT 'Other',
+        last_seen BIGINT,
+        subscribed BOOLEAN,
+        source TEXT NOT NULL DEFAULT 'manual',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        checked_at BIGINT NOT NULL DEFAULT 0
+      );
+    `);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS push_sends (
+        id BIGSERIAL PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        target TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        status TEXT NOT NULL,
+        recipients INTEGER,
+        expected_phones INTEGER,
+        onesignal_id TEXT NOT NULL DEFAULT '',
+        problem TEXT NOT NULL DEFAULT '',
+        push_date TEXT NOT NULL DEFAULT '',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+    `);
+    await this.pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_push_sends_date ON push_sends(push_date, target, status);
+    `);
+  }
+
+  async listTestPhones() {
+    const result = await this.pool.query(`
+      SELECT * FROM push_test_phones ORDER BY id ASC
+    `);
+    return result.rows.map(testPhoneRow);
+  }
+
+  async getTestPhone(id) {
+    const result = await this.pool.query("SELECT * FROM push_test_phones WHERE id = $1", [id]);
+    return result.rows[0] ? testPhoneRow(result.rows[0]) : null;
+  }
+
+  // The new row, or null when that subscription ID is already listed.
+  async addTestPhone(f) {
+    const result = await this.pool.query(`
+      INSERT INTO push_test_phones (subscription_id, name, platform, last_seen, subscribed, source, created_at, updated_at, checked_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7)
+      ON CONFLICT (subscription_id) DO NOTHING
+      RETURNING *
+    `, [f.subscriptionId, clip(f.name), clip(f.platform), f.lastSeen, f.subscribed, clip(f.source), f.at]);
+    return result.rows[0] ? testPhoneRow(result.rows[0]) : null;
+  }
+
+  async renameTestPhone(id, name, at) {
+    const result = await this.pool.query(`
+      UPDATE push_test_phones SET name = $2, updated_at = $3 WHERE id = $1 RETURNING *
+    `, [id, clip(name), at]);
+    return result.rows[0] ? testPhoneRow(result.rows[0]) : null;
+  }
+
+  async updateTestPhoneStatus(id, f) {
+    await this.pool.query(`
+      UPDATE push_test_phones SET platform = $2, last_seen = $3, subscribed = $4, checked_at = $5 WHERE id = $1
+    `, [id, clip(f.platform), f.lastSeen, f.subscribed, f.checkedAt]);
+  }
+
+  async deleteTestPhone(id) {
+    const result = await this.pool.query("DELETE FROM push_test_phones WHERE id = $1", [id]);
+    return result.rowCount > 0;
+  }
+
+  // Claims an idempotency key for one send. { claimed: true, row } when this
+  // caller may send now (new key, or a failed / stuck-in-"sending" one that
+  // may be tried again: the OneSignal idempotency_key stops a double send);
+  // { claimed: false, row } otherwise (already sent, or being sent).
+  async claimPushSend(f) {
+    const inserted = await this.pool.query(`
+      INSERT INTO push_sends (idempotency_key, target, source, status, expected_phones, push_date, created_at, updated_at)
+      VALUES ($1, $2, $3, 'sending', $4, $5, $6, $6)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      RETURNING *
+    `, [f.key, f.target, f.source, f.expectedPhones, f.pushDate, f.at]);
+    if (inserted.rows[0]) {
+      return { claimed: true, row: pushSendRow(inserted.rows[0]) };
+    }
+    const retried = await this.pool.query(`
+      UPDATE push_sends SET status = 'sending', problem = '', expected_phones = $3, push_date = $4, updated_at = $5
+      WHERE idempotency_key = $1 AND target = $2
+        AND (status = 'failed' OR (status = 'sending' AND updated_at < $6))
+      RETURNING *
+    `, [f.key, f.target, f.expectedPhones, f.pushDate, f.at, f.staleBefore]);
+    if (retried.rows[0]) {
+      return { claimed: true, row: pushSendRow(retried.rows[0]) };
+    }
+    const existing = await this.pool.query("SELECT * FROM push_sends WHERE idempotency_key = $1", [f.key]);
+    return { claimed: false, row: existing.rows[0] ? pushSendRow(existing.rows[0]) : null };
+  }
+
+  async finishPushSend(id, f) {
+    await this.pool.query(`
+      UPDATE push_sends SET status = $2, recipients = $3, onesignal_id = $4, problem = $5, push_date = $6, updated_at = $7
+      WHERE id = $1
+    `, [id, f.status, f.recipients, clip(f.onesignalId), clip(f.problem), f.pushDate, f.at]);
+  }
+
+  // Pushes sent to everyone on a Europe/London date ("YYYY-MM-DD").
+  async countPushSends(date, target) {
+    const result = await this.pool.query(`
+      SELECT COUNT(*) AS count FROM push_sends WHERE push_date = $1 AND target = $2 AND status = 'sent'
+    `, [date, target]);
+    return Number(result.rows[0].count);
+  }
+
+  // Manual / scheduled sends and Top-10 pushes (test ones too), newest
+  // first. Counts and results only: no names.
+  async listPushHistory(limit) {
+    const result = await this.pool.query(`
+      SELECT at, target, recipients, status, source FROM (
+        SELECT updated_at AS at, target, recipients, status, source, id, 1 AS kind FROM push_sends
+        UNION ALL
+        SELECT COALESCE(processed_at, created_at) AS at,
+               CASE WHEN is_test THEN 'test' ELSE 'all' END AS target,
+               NULL::INTEGER AS recipients, push_result AS status, 'top10' AS source, id, 0 AS kind
+        FROM congrats_queue
+        WHERE push_result NOT IN ('', 'off')
+      ) AS sends
+      ORDER BY at DESC, kind DESC, id DESC
+      LIMIT $1
+    `, [limit]);
+    return result.rows.map((row) => ({
+      at: Number(row.at),
+      target: row.target,
+      recipients: row.recipients === null ? null : Number(row.recipients),
+      status: row.status,
+      source: row.source
+    }));
   }
 
   // Outbox for sign-ups on their way to onboarding-bridge, and the alert
@@ -1076,6 +1224,38 @@ function clip(value) {
 }
 
 // BIGINT columns arrive as strings; keep NULL as null instead of 0.
+function testPhoneRow(row) {
+  return {
+    id: Number(row.id),
+    subscriptionId: row.subscription_id,
+    name: row.name,
+    platform: row.platform,
+    lastSeen: nullableNumber(row.last_seen),
+    subscribed: row.subscribed === null ? null : Boolean(row.subscribed),
+    source: row.source,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    checkedAt: Number(row.checked_at)
+  };
+}
+
+function pushSendRow(row) {
+  return {
+    id: Number(row.id),
+    key: row.idempotency_key,
+    target: row.target,
+    source: row.source,
+    status: row.status,
+    recipients: row.recipients === null ? null : Number(row.recipients),
+    expectedPhones: row.expected_phones === null ? null : Number(row.expected_phones),
+    onesignalId: row.onesignal_id,
+    problem: row.problem,
+    pushDate: row.push_date,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at)
+  };
+}
+
 function nullableNumber(value) {
   return value === null || value === undefined ? null : Number(value);
 }

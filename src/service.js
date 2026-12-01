@@ -5,6 +5,7 @@ const { Alerter } = require("./alerts");
 const { OnboardingOutbox } = require("./onboarding-outbox");
 const { SupportNotifier } = require("./notify-support");
 const { CongratsService, isApproved } = require("./congrats");
+const { ManualPushService } = require("./manual-push");
 const { compareEntries } = require("./ranking");
 
 // Stored request metadata is clamped so a hostile header cannot bloat history.
@@ -59,6 +60,11 @@ class LeaderboardService {
         supportNotifier: this.supportNotifier,
         livePublicKeys: this.observer.settings.expectedPublicKeys
       })
+      : null;
+    // Manual / scheduled app pushes from the support site (test phones,
+    // send, history). Needs its tables (Postgres, tests' fake).
+    this.manualPush = typeof storage.claimPushSend === "function"
+      ? new ManualPushService({ storage, config, congrats: this.congrats })
       : null;
     this.lastSessionErrorLogAt = 0;
     this.pruneTimer = null;
@@ -307,6 +313,13 @@ class LeaderboardService {
   // Test push to PUSH_TEST_SEGMENT (the support site does its own bell tests).
   async adminSendCongratsTestPush() {
     return this.requireCongrats().sendTestPush();
+  }
+
+  requireManualPush() {
+    if (!this.manualPush) {
+      throw createHttpError(404, "App pushes need the Postgres storage.");
+    }
+    return this.manualPush;
   }
 
   requireCongrats() {

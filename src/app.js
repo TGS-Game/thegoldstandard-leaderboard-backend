@@ -292,7 +292,7 @@ function createApp(service, config) {
   // --- Top-10 congratulations API (push settings + test push) ---------------
   // Used server-to-server by the support site's Notifications admin with
   // `Authorization: Bearer <LEADERBOARD_CONGRATS_TOKEN>`. That token opens
-  // ONLY these three routes (every other admin route ignores it); admin
+  // ONLY these routes and /admin/api/push/* (every other admin route ignores it); admin
   // sessions and ADMIN_TOKEN still work here too. The token is never logged.
   const congratsTokenEnabled = Boolean(config.congratsToken)
     && !(config.adminToken && auth.timingSafeEqualStrings(config.congratsToken, config.adminToken));
@@ -387,13 +387,35 @@ function createApp(service, config) {
       }
     });
 
+    // --- Manual / scheduled app pushes (same token, limiter and auth) -------
+    // See src/manual-push.js. Test sends go ONLY to the chosen test phones.
+    const pushRoute = (handler) => async (req, res, next) => {
+      try {
+        res.status(200).json(await handler(service.requireManualPush(), req));
+      } catch (error) {
+        next(error);
+      }
+    };
+    app.get("/admin/api/push/summary", requireCongratsAuth, pushRoute((push) => push.summary()));
+    app.get("/admin/api/push/test-phones", requireCongratsAuth, pushRoute((push) => push.listTestPhones()));
+    app.post("/admin/api/push/test-phones", requireCongratsAuth, requireJson,
+      pushRoute((push, req) => push.addTestPhone(req.body)));
+    app.post("/admin/api/push/test-phones/:id", requireCongratsAuth, requireJson,
+      pushRoute((push, req) => push.renameTestPhone(req.params.id, req.body)));
+    app.delete("/admin/api/push/test-phones/:id", requireCongratsAuth,
+      pushRoute((push, req) => push.removeTestPhone(req.params.id)));
+    app.post("/admin/api/push/send", requireCongratsAuth, requireJson, pushRoute((push, req) => push.send(req.body)));
+    app.get("/admin/api/push/history", requireCongratsAuth, pushRoute((push, req) => push.history(req.query.limit)));
+
     // Errors on these routes answer JSON { error } (the support site shows it).
-    app.use("/admin/api/congrats", (error, _req, res, _next) => {
+    app.use(["/admin/api/congrats", "/admin/api/push"], (error, _req, res, _next) => {
       const status = error.status || error.statusCode || 500;
       if (status >= 500) {
-        console.error(error);
+        console.error(status === 500 ? error : `[push-api] ${status}: ${error.message}`);
       }
-      const message = status >= 500 ? "Internal server error." : (error.expose === false ? "Bad request." : error.message || "Bad request.");
+      // 502 / 503 are ours (OneSignal refused or not set up): their message is
+      // shown; anything unexpected (500) is not.
+      const message = status >= 500 && !(status === 502 || status === 503) ? "Internal server error." : (error.expose === false ? "Bad request." : error.message || "Bad request.");
       res.status(status).json({ error: message });
     });
   }

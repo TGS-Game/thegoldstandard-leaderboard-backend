@@ -35,6 +35,7 @@
 
 const crypto = require("crypto");
 const { compareEntries } = require("./ranking");
+const { postNotification, safeJson } = require("./onesignal");
 
 const DEFAULT_TEXT = "Congratulations to {name}, {score}, now {position} on the leaderboard!";
 const PUSH_HEADING = "SwitchMax leaderboard";
@@ -53,9 +54,7 @@ const DEFAULT_ONESIGNAL_URL = "https://api.onesignal.com/notifications?c=push";
 const DEFAULT_PUSH_SEGMENT = "Subscribed Users";
 const DEFAULT_PUSH_TEST_SEGMENT = "Test Users";
 const PUSH_TIMEOUT_MS = 10000;
-const PUSH_MAX_TRIES = 3;
 const PUSH_RETRY_DELAYS_MS = [2000, 8000];
-const MAX_RETRY_AFTER_MS = 60000;
 const LEASE_SECONDS = 120;
 const BATCH_SIZE = 10;
 const MERGE_TAGS = ["name", "country", "score", "position", "link"];
@@ -624,7 +623,7 @@ class CongratsService {
       included_segments: [segment],
       idempotency_key: stableUuid(idempotencyName)
     });
-    const outcome = await this.pushAttempt(body, 1);
+    const outcome = await this.pushAttempt(body);
     const failed = outcome.result === "failed";
     await this.problem(PUSH_ALERT_KEY, failed, () =>
       `Leaderboard: a top-10 congratulations app push for ${values.name} failed (${outcome.problem}). ` +
@@ -637,52 +636,19 @@ class CongratsService {
     return outcome.result;
   }
 
-  async pushAttempt(body, tryNumber) {
-    let problem;
-    let waitMs = this.pushRetryDelaysMs[tryNumber - 1] || 0;
-    try {
-      const response = await this.fetchImpl(this.oneSignalUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: `Key ${this.apiKey}`
-        },
-        body,
-        signal: AbortSignal.timeout(this.pushTimeoutMs)
-      });
-      const text = await response.text().catch(() => "");
-      if (response.ok) {
-        const json = safeJson(text);
-        if (json && json.id) {
-          return { result: "ok" };
-        }
-        // 200 with no id: OneSignal created nothing (e.g. nobody in the segment).
-        const errors = json && json.errors ? JSON.stringify(json.errors).slice(0, 200) : "no id";
-        console.warn(`[congrats] push: OneSignal sent nothing (${errors}).`);
-        return { result: "none" };
-      }
-      problem = `OneSignal HTTP ${response.status}${describeErrors(text)}`;
-      if (response.status !== 429 && response.status < 500) {
-        console.error(`[congrats] push refused: ${problem}; not retried.`);
-        return { result: "failed", problem };
-      }
-      const retryAfter = Number.parseInt(response.headers.get("retry-after"), 10);
-      if (Number.isFinite(retryAfter) && retryAfter >= 0) {
-        waitMs = Math.min(retryAfter * 1000, MAX_RETRY_AFTER_MS);
-      }
-    } catch (error) {
-      problem = error && error.name === "TimeoutError"
-        ? `timeout after ${this.pushTimeoutMs} ms`
-        : String((error && error.message) || error).slice(0, 200);
-    }
-    if (tryNumber >= PUSH_MAX_TRIES) {
-      console.error(`[congrats] push: gave up after ${tryNumber} tries (${problem}).`);
-      return { result: "failed", problem };
-    }
-    console.warn(`[congrats] push: try ${tryNumber} failed (${problem}); retrying.`);
-    await sleep(waitMs);
-    return this.pushAttempt(body, tryNumber + 1);
+  // One OneSignal POST with retries (shared helper, see onesignal.js).
+  // 200 with no id ("none"): OneSignal created nothing (e.g. nobody in the
+  // segment).
+  async pushAttempt(body) {
+    return postNotification({
+      fetchImpl: this.fetchImpl,
+      url: this.oneSignalUrl,
+      apiKey: this.apiKey,
+      body,
+      timeoutMs: this.pushTimeoutMs,
+      retryDelaysMs: this.pushRetryDelaysMs,
+      logPrefix: "[congrats] push"
+    });
   }
 
   // --- Slack ----------------------------------------------------------------------
@@ -756,31 +722,6 @@ function publicRow(row) {
     bell: row.bellResult,
     push: row.pushResult
   };
-}
-
-function describeErrors(text) {
-  const json = safeJson(text);
-  if (json && json.errors) {
-    return `: ${JSON.stringify(json.errors).slice(0, 200)}`;
-  }
-  return "";
-}
-
-function safeJson(text) {
-  try {
-    return text ? JSON.parse(text) : null;
-  } catch (_error) {
-    return null;
-  }
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (timer.unref) {
-      timer.unref();
-    }
-  });
 }
 
 function shortId(value) {

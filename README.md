@@ -89,7 +89,7 @@ http://localhost:8787
   Europe/London day) until a limit is saved through the settings API.
 - `LEADERBOARD_CONGRATS_TOKEN`: Optional. Server-to-server Bearer token for the
   support site's Notifications admin (same value there). It opens only the three
-  congratulations routes below, nothing else. Unset: that door is closed.
+  congratulations routes and the `/admin/api/push/*` routes below, nothing else. Unset: that door is closed.
 - `GAME_LINK_URL`: Optional. The `{link}` merge tag. Default
   `https://support.thegoldstandard.com/auvesta/switchmax-game.html`.
 - `ONESIGNAL_APP_ID`, `ONESIGNAL_API_KEY`: Optional. The SwitchMax app's OneSignal
@@ -214,6 +214,34 @@ must be JSON; errors answer `{ "error": "..." }`.
 - `POST /admin/api/congrats/test-push` `{}`: `{ result, text }` (sample values,
   saved text, `PUSH_TEST_SEGMENT` only, whatever the switch and limit say); 429
   within 20 s of the last one.
+
+**Manual / scheduled app pushes** (`src/manual-push.js`), same Bearer token,
+limit and JSON errors. Manual pushes never count toward the Top-10 daily limit.
+
+- `GET /admin/api/push/summary`: `{ linked, audience: { segment, phones, counted_at,
+  method }, sent_all_today, congrats_cap: { used, cap } }`. `phones` = OneSignal
+  `GET /apps/{app_id}` `messageable_players` (cached 5 min) when `PUSH_SEGMENT` is
+  a whole-app segment ("Total Subscriptions" / "Subscribed Users"), else `null`
+  (OneSignal has no segment-size API). `sent_all_today`: pushes to everyone this
+  Europe/London day (no test sends, no Top-10 pushes).
+- `GET /admin/api/push/test-phones`: `{ phones: [{ id, subscription_id, name,
+  platform, last_seen, subscribed, source }], auto_import: "unsupported", how_to }`.
+  OneSignal cannot list test subscriptions or segment members, so phones are added
+  by subscription ID; platform and last seen are re-read (read-only) every 10 min.
+- `POST /admin/api/push/test-phones` `{ subscription_id, name }`: checked with
+  OneSignal (read-only GETs) -> `{ phone }`; 400 unknown ID, 409 already listed.
+- `POST /admin/api/push/test-phones/:id` `{ name }`: rename -> `{ phone }`.
+- `DELETE /admin/api/push/test-phones/:id`: removes it from this list only.
+- `POST /admin/api/push/send` `{ idempotency_key, title?, text, target: "test" |
+  "all", test_phone_ids?, expected_phones?, source?: "manual" | "scheduled" }` ->
+  `{ status: "sent" | "duplicate", recipients, onesignal_id }`. `"test"` sends with
+  `include_subscription_ids` of ONLY the given phones (missing, empty or unknown
+  ids: 400; never a segment). `"all"` uses `PUSH_SEGMENT`. The same key never
+  sends twice (409 while it is being sent or if reused for another target); a
+  failed send (502) may be tried again with the same key (same OneSignal
+  `idempotency_key`). 503 when OneSignal is not set up.
+- `GET /admin/api/push/history?limit=50`: `{ rows: [{ at, target, recipients,
+  status, source: "manual" | "scheduled" | "top10" }] }` (counts only, no names).
 
 There is no settings page here: `GET /admin/congrats` redirects to `/admin`, and
 `/sso` only sends the browser to `/admin`.
