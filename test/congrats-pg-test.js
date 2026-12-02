@@ -109,7 +109,7 @@ async function main() {
   const hub = { Authorization: "Bearer pg-congrats-token" };
   const stateRes = await h.request(app.base, { path: "/admin/api/congrats", headers: hub });
   const state = JSON.parse(stateRes.body);
-  check("state from Postgres via the congrats token: push Off, recent without names", stateRes.status === 200 && state.settings.pushMode === "off" && state.recent[0].position === "1st" && state.recent[0].bell === "sent" && !JSON.stringify(state.recent).includes("Test Player") && JSON.stringify(state.push.lastSent) === JSON.stringify({ at: 2410, position: "1st" }), stateRes.body);
+  check("state from Postgres via the congrats token: push Off, recent without names", stateRes.status === 200 && state.settings.pushMode === "off" && state.recent[0].position === "1st" && state.recent[0].bell === "sent" && !JSON.stringify(state.recent).includes("Test Player") && JSON.stringify(state.push.lastSent) === JSON.stringify({ at: new Date(2410 * 1000).toISOString(), position: "1st" }), stateRes.body);
   const saved = await h.request(app.base, { method: "POST", path: "/admin/api/congrats/settings", headers: hub, body: { pushText: "Hi {name}", pushCap: 3 } });
   check("settings saved to Postgres via the token", saved.status === 200 && (await storage.getSetting("congrats_push_text")) === "Hi {name}" && (await storage.getSetting("congrats_push_cap")) === "3" && (await storage.getSetting("congrats_push_mode")) === null);
   await storage.setSetting("congrats_push_mode", "test", 4);
